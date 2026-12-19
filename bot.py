@@ -1,6 +1,7 @@
 import os
 import asyncio
 import io
+import json
 import sqlite3
 import discord
 import shutil
@@ -261,6 +262,7 @@ class ShulkerBot(commands.Bot):
         self.add_view(StatsPanelView())
         self.add_view(BirthdayPanelView())
         self.add_view(FuncionesPanelView())
+        self.add_view(EncuestaDecisionView())
         print("✅ Vistas persistentes registradas en setup_hook")
 
 bot = ShulkerBot(command_prefix="!", intents=intents)
@@ -6426,6 +6428,375 @@ def crear_backup_db(motivo: str = "manual") -> str | None:
     except Exception as e:
         print(f"❌ Backup falló: {e}")
         return None
+
+
+# ===============================
+# ENCUESTA NUEVA ETAPA (DM a todos los miembros)
+# ===============================
+cursor.execute("""
+CREATE TABLE IF NOT EXISTS encuesta_envios (
+    user_id INTEGER PRIMARY KEY,
+    username TEXT,
+    status TEXT NOT NULL,
+    sent_at TEXT NOT NULL
+)
+""")
+cursor.execute("""
+CREATE TABLE IF NOT EXISTS encuesta_respuestas (
+    user_id INTEGER PRIMARY KEY,
+    username TEXT,
+    decision TEXT NOT NULL,
+    respuestas TEXT,
+    created_at TEXT NOT NULL
+)
+""")
+db.commit()
+
+ENCUESTA_CANAL_NOMBRE = "📥・respuestas-encuesta"
+ENCUESTA_DECISIONES = {
+    "sigo": ("✅ Se compromete", 0x2ECC71),
+    "dudas": ("🤔 Tiene dudas", 0xF1C40F),
+    "nosigo": ("❌ No sigue", 0xE74C3C),
+}
+
+
+def embed_encuesta(nombre: str) -> discord.Embed:
+    e = discord.Embed(
+        title="⚡ ENDCORE TEAM · Empieza una nueva etapa",
+        color=0x9B59B6,
+        description=(
+            f"Hola **{nombre}**, vamos directo al punto:\n\n"
+            "**ECR empieza de cero.** Se acabaron las metas forzadas, los mínimos y los strikes. "
+            "Reiniciamos todo, menos lo que ya construimos juntos: **nuestras islas y nuestras reglas.**"
+        ),
+    )
+    e.add_field(
+        name="🎯 Tú eliges cómo aportar",
+        value=(
+            "Poner End · aportar End · farmear pases (minería o mobs) · decoración · "
+            "expansión de la isla · orden de parcelas · organizar eventos del team.\n"
+            "Haces lo que te gusta y en lo que eres bueno. **Nadie te lo impone.**"
+        ),
+        inline=False,
+    )
+    e.add_field(
+        name="⭐ Todo aporte cuenta",
+        value="Cada cosa que hagas por la isla se registra y te da **puntos**. Sin trampas y sin favoritos.",
+        inline=False,
+    )
+    e.add_field(
+        name="🏅 Los puntos te suben de rango",
+        value=(
+            "Más rango, más acceso: **color propio, canales privados, voz en las decisiones del team** "
+            "y la confianza para **invitar a alguien al clan**."
+        ),
+        inline=False,
+    )
+    e.add_field(
+        name="🤝 Por qué te escribimos a ti",
+        value=(
+            "No buscamos números, buscamos **un equipo firme**. Antes de arrancar queremos saber "
+            "quién está de verdad. Son **2 minutos**.\n\n"
+            "Tu respuesta llega **directo al dueño del clan**, nadie más la ve. "
+            "Se lee, se toma en cuenta y **será aceptada sea cual sea**, también si decides no seguir."
+        ),
+        inline=False,
+    )
+    e.set_footer(text="ENDCORE TEAM · Elige una opción aquí abajo 👇")
+    return e
+
+
+def guardar_respuesta_encuesta(user: discord.abc.User, decision: str, respuestas: dict) -> bool:
+    """Guarda (o reemplaza) la respuesta. Devuelve True si ya había respondido antes."""
+    cursor.execute("SELECT 1 FROM encuesta_respuestas WHERE user_id = ?", (user.id,))
+    ya = cursor.fetchone() is not None
+    cursor.execute(
+        "INSERT OR REPLACE INTO encuesta_respuestas (user_id, username, decision, respuestas, created_at) VALUES (?, ?, ?, ?, ?)",
+        (user.id, str(user), decision, json.dumps(respuestas, ensure_ascii=False), local_now().isoformat()),
+    )
+    db.commit()
+    return ya
+
+
+def guild_encuesta() -> discord.Guild | None:
+    gid = int(get_progress_value("encuesta_guild_id", "0") or 0)
+    return bot.get_guild(gid) if gid else (bot.guilds[0] if bot.guilds else None)
+
+
+async def obtener_canal_respuestas(guild: discord.Guild) -> discord.TextChannel:
+    """Canal que solo ve el dueño (y el bot). Se crea una vez y se recuerda su ID."""
+    cid = int(get_progress_value("encuesta_canal_id", "0") or 0)
+    ch = guild.get_channel(cid) if cid else None
+    if isinstance(ch, discord.TextChannel):
+        return ch
+    owner = guild.owner or await guild.fetch_member(guild.owner_id)
+    overwrites = {
+        guild.default_role: discord.PermissionOverwrite(view_channel=False),
+        owner: discord.PermissionOverwrite(view_channel=True, read_message_history=True),
+        guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, embed_links=True),
+    }
+    for rid in (ROLE_STAFF_ID, ROLE_ECR_ID, ROLE_INVITADO_ID):
+        role = guild.get_role(rid)
+        if role:
+            overwrites[role] = discord.PermissionOverwrite(view_channel=False)
+    cat = next((c for c in guild.categories if "staff" in c.name.lower()), None)
+    ch = await guild.create_text_channel(
+        ENCUESTA_CANAL_NOMBRE, category=cat, overwrites=overwrites,
+        reason="Respuestas privadas de la encuesta (solo dueño)",
+    )
+    set_progress_value("encuesta_canal_id", str(ch.id))
+    db.commit()
+    return ch
+
+
+async def enviar_respuesta_al_dueno(user: discord.abc.User, decision: str, respuestas: dict, actualizada: bool):
+    guild = guild_encuesta()
+    if not guild:
+        print("⚠️ Encuesta: no encontré el servidor para publicar la respuesta")
+        return
+    label, color = ENCUESTA_DECISIONES[decision]
+    e = discord.Embed(title=f"{label}{' · (actualizó su respuesta)' if actualizada else ''}", color=color)
+    member = guild.get_member(user.id)
+    roles = []
+    if member:
+        roles = [r.name for r in member.roles if r.id in (ROLE_STAFF_ID, ROLE_ECR_ID, ROLE_INVITADO_ID)]
+    e.set_author(name=str(user), icon_url=user.display_avatar.url)
+    e.description = f"{user.mention} · `{user.id}`" + (f"\nRoles: {', '.join(roles)}" if roles else "")
+    for pregunta, resp in respuestas.items():
+        e.add_field(name=pregunta, value=(resp or "—")[:1024], inline=False)
+    e.set_footer(text=f"Encuesta nueva etapa · {local_now().strftime('%d/%m/%Y %H:%M')}")
+    try:
+        ch = await obtener_canal_respuestas(guild)
+        await ch.send(embed=e)
+    except Exception as ex:
+        print(f"❌ Encuesta: no pude publicar la respuesta de {user}: {ex}")
+
+
+async def _cerrar_encuesta(interaction: discord.Interaction, decision: str, respuestas: dict, gracias: str):
+    actualizada = guardar_respuesta_encuesta(interaction.user, decision, respuestas)
+    await interaction.response.send_message(gracias)
+    await enviar_respuesta_al_dueno(interaction.user, decision, respuestas, actualizada)
+
+
+class EncuestaSigoModal(discord.ui.Modal, title="Me comprometo con ECR"):
+    labor = discord.ui.TextInput(
+        label="¿Qué labor quieres asumir? (máx. 2)",
+        placeholder="Ej: poner End y decoración",
+        max_length=200,
+    )
+    tiempo = discord.ui.TextInput(
+        label="¿Cuánto tiempo REAL puedes dar por semana?",
+        placeholder="Ej: 5 horas, sobre todo fines de semana",
+        max_length=100,
+    )
+    motivacion = discord.ui.TextInput(
+        label="¿Qué te haría dar lo mejor de ti en el team?",
+        style=discord.TextStyle.paragraph,
+        max_length=500,
+    )
+    mejora = discord.ui.TextInput(
+        label="¿Qué cambiarías o mejorarías del clan?",
+        style=discord.TextStyle.paragraph,
+        required=False,
+        max_length=500,
+    )
+    nick = discord.ui.TextInput(label="Tu nick en Minecraft", max_length=32)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await _cerrar_encuesta(interaction, "sigo", {
+            "🎯 Labor": self.labor.value,
+            "⏱️ Tiempo por semana": self.tiempo.value,
+            "🔥 Qué lo motiva": self.motivacion.value,
+            "🛠️ Qué mejoraría": self.mejora.value,
+            "🎮 Nick": self.nick.value,
+        }, (
+            "✅ **Respuesta recibida y aceptada.**\n"
+            "Gracias por dar el paso. Ya estás en la lista de quienes arrancan esta nueva etapa: "
+            "muy pronto vas a poder elegir tu labor en el Discord. Nos vemos en la isla. ⚡"
+        ))
+
+
+class EncuestaDudasModal(discord.ui.Modal, title="Tengo dudas"):
+    dudas = discord.ui.TextInput(
+        label="¿Qué dudas tienes o qué te frena?",
+        style=discord.TextStyle.paragraph,
+        max_length=800,
+    )
+    condicion = discord.ui.TextInput(
+        label="¿Qué tendría que pasar para que te sumes?",
+        style=discord.TextStyle.paragraph,
+        required=False,
+        max_length=500,
+    )
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await _cerrar_encuesta(interaction, "dudas", {
+            "❓ Dudas": self.dudas.value,
+            "🔑 Qué necesita para sumarse": self.condicion.value,
+        }, (
+            "✅ **Respuesta recibida y aceptada.**\n"
+            "Las dudas son bienvenidas: el dueño del clan las va a leer personalmente. "
+            "Si quieres, puedes volver a este mensaje y elegir otra opción cuando lo tengas claro."
+        ))
+
+
+class EncuestaNoSigoModal(discord.ui.Modal, title="No voy a seguir"):
+    motivo = discord.ui.TextInput(
+        label="¿Algo que quieras decirnos? (opcional)",
+        style=discord.TextStyle.paragraph,
+        required=False,
+        max_length=800,
+    )
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await _cerrar_encuesta(interaction, "nosigo", {
+            "💬 Motivo": self.motivo.value,
+        }, (
+            "✅ **Respuesta recibida y aceptada.**\n"
+            "Gracias por ser sincero y por el tiempo que le diste a ECR. "
+            "Las puertas quedan abiertas si algún día quieres volver."
+        ))
+
+
+class EncuestaDecisionView(discord.ui.View):
+    """Botones persistentes del DM (siguen funcionando tras reiniciar el bot)."""
+
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Me comprometo", style=discord.ButtonStyle.success, emoji="✅", custom_id="encuesta_sigo_v1")
+    async def sigo(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(EncuestaSigoModal())
+
+    @discord.ui.button(label="Tengo dudas", style=discord.ButtonStyle.secondary, emoji="🤔", custom_id="encuesta_dudas_v1")
+    async def dudas(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(EncuestaDudasModal())
+
+    @discord.ui.button(label="No voy a seguir", style=discord.ButtonStyle.danger, emoji="❌", custom_id="encuesta_nosigo_v1")
+    async def nosigo(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(EncuestaNoSigoModal())
+
+
+def destinatarios_encuesta(guild: discord.Guild) -> list[discord.Member]:
+    """Todos los miembros humanos que aún no la recibieron (los fallidos se reintentan)."""
+    cursor.execute("SELECT user_id FROM encuesta_envios WHERE status = 'sent'")
+    ya = {int(r["user_id"]) for r in cursor.fetchall()}
+    return [m for m in guild.members if not m.bot and m.id not in ya]
+
+
+async def _enviar_encuesta_masiva(aviso: discord.Message, miembros: list[discord.Member]):
+    ok = fallo = 0
+    for i, m in enumerate(miembros, 1):
+        try:
+            await m.send(embed=embed_encuesta(m.display_name), view=EncuestaDecisionView())
+            status = "sent"
+            ok += 1
+        except (discord.Forbidden, discord.HTTPException):
+            status = "failed"  # DMs cerrados
+            fallo += 1
+        cursor.execute(
+            "INSERT OR REPLACE INTO encuesta_envios (user_id, username, status, sent_at) VALUES (?, ?, ?, ?)",
+            (m.id, str(m), status, local_now().isoformat()),
+        )
+        db.commit()
+        if i % 10 == 0:
+            try:
+                await aviso.edit(content=f"📨 Enviando… {i}/{len(miembros)} (✅ {ok} · ❌ {fallo})")
+            except discord.HTTPException:
+                pass
+        await asyncio.sleep(1.5)  # ritmo suave para que Discord no lo tome como spam
+    await aviso.edit(content=(
+        f"✅ **Encuesta enviada.** Recibieron: **{ok}** · DMs cerrados: **{fallo}**\n"
+        f"Usa `!encuestaclan estado` para ver quién respondió."
+    ))
+
+
+class EncuestaConfirmarView(discord.ui.View):
+    def __init__(self, autor_id: int, miembros: list[discord.Member]):
+        super().__init__(timeout=120)
+        self.autor_id = autor_id
+        self.miembros = miembros
+
+    @discord.ui.button(label="Enviar ahora", style=discord.ButtonStyle.success, emoji="📨")
+    async def enviar(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.autor_id:
+            await interaction.response.send_message("Solo quien lanzó el comando puede confirmar.", ephemeral=True)
+            return
+        self.stop()
+        await interaction.response.edit_message(content=f"📨 Enviando a {len(self.miembros)} miembros…", view=None)
+        aviso = await interaction.original_response()
+        asyncio.create_task(_enviar_encuesta_masiva(aviso, self.miembros))
+
+    @discord.ui.button(label="Cancelar", style=discord.ButtonStyle.secondary)
+    async def cancelar(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.autor_id:
+            await interaction.response.send_message("Solo quien lanzó el comando puede cancelar.", ephemeral=True)
+            return
+        self.stop()
+        await interaction.response.edit_message(content="Cancelado. No se envió nada.", view=None)
+
+
+@bot.command(name="encuestaclan")
+@commands.has_permissions(administrator=True)
+async def encuestaclan(ctx, modo: str = "prueba"):
+    """
+    !encuestaclan          → te la manda SOLO a ti para probarla
+    !encuestaclan enviar   → confirmación y envío a todos
+    !encuestaclan estado   → quién la recibió y quién respondió
+    """
+    guild = ctx.guild
+    set_progress_value("encuesta_guild_id", str(guild.id))
+    db.commit()
+    await obtener_canal_respuestas(guild)
+    modo = modo.lower()
+
+    if modo == "prueba":
+        try:
+            await ctx.author.send(embed=embed_encuesta(ctx.author.display_name), view=EncuestaDecisionView())
+            await ctx.reply("📬 Te la mandé por privado. Respóndela para ver cómo llega al canal de respuestas.", mention_author=False)
+        except discord.Forbidden:
+            await ctx.reply("❌ Tienes los DMs cerrados para este servidor.", mention_author=False)
+        return
+
+    if modo == "enviar":
+        if not guild.chunked:
+            await guild.chunk()
+        miembros = destinatarios_encuesta(guild)
+        if not miembros:
+            await ctx.reply("ℹ️ Todos los miembros ya la recibieron.", mention_author=False)
+            return
+        await ctx.reply(
+            f"📨 Se enviará por privado a **{len(miembros)}** miembros (sin bots). "
+            f"Tardará unos {len(miembros) * 2 // 60 + 1} min. ¿Confirmas?",
+            view=EncuestaConfirmarView(ctx.author.id, miembros),
+            mention_author=False,
+        )
+        return
+
+    if modo == "estado":
+        cursor.execute("SELECT status, COUNT(*) AS n FROM encuesta_envios GROUP BY status")
+        envios = {r["status"]: r["n"] for r in cursor.fetchall()}
+        cursor.execute("SELECT decision, COUNT(*) AS n FROM encuesta_respuestas GROUP BY decision")
+        resp = {r["decision"]: r["n"] for r in cursor.fetchall()}
+        cursor.execute("""
+            SELECT e.username FROM encuesta_envios e
+            LEFT JOIN encuesta_respuestas r ON r.user_id = e.user_id
+            WHERE e.status = 'sent' AND r.user_id IS NULL
+        """)
+        sin = [r["username"] for r in cursor.fetchall()]
+        cursor.execute("SELECT username FROM encuesta_envios WHERE status = 'failed'")
+        cerrados = [r["username"] for r in cursor.fetchall()]
+        txt = (
+            f"📊 **Encuesta nueva etapa**\n"
+            f"Enviadas: **{envios.get('sent', 0)}** · DMs cerrados: **{envios.get('failed', 0)}**\n"
+            f"✅ Se comprometen: **{resp.get('sigo', 0)}** · 🤔 Dudas: **{resp.get('dudas', 0)}** · ❌ No siguen: **{resp.get('nosigo', 0)}**\n"
+            f"⏳ Sin responder ({len(sin)}): {', '.join(sin[:40]) or '—'}\n"
+            f"🔒 DMs cerrados ({len(cerrados)}): {', '.join(cerrados[:40]) or '—'}"
+        )
+        await ctx.reply(txt[:1990], mention_author=False)
+        return
+
+    await ctx.reply("Uso: `!encuestaclan` (prueba) · `!encuestaclan enviar` · `!encuestaclan estado`", mention_author=False)
 
 
 def _quien_ve(channel, grupos) -> list[str]:
