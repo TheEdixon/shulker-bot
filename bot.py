@@ -52,6 +52,13 @@ ROLE_CONSTRUCTOR_ID = 1535184214448799864
 # Canal público de reglas del team (pon el ID real de #reglas)
 RULES_CHANNEL_ID = 1462316362004434978
 
+# ===============================
+# ROLES BASE DEL TEAM
+# ===============================
+ROLE_STAFF_ID = 1482258859635511407     # aprueba revisiones / ECR
+ROLE_ECR_ID = 1468591940391014440       # miembro del team: acceso a lo básico
+ROLE_INVITADO_ID = 1568095795524407440  # solo ve la sección INVITADOS
+
 # key -> (role_id, emoji, label, descripcion)
 FUNCIONES_TEAM = {
     "minero": (ROLE_MINERO_ID, "⛏️", "Minero", "Farmea y aporta End"),
@@ -189,7 +196,7 @@ DAILY_SHULKER_GOAL = 120
 EVENTO_START_DATE = date(2026, 7, 25)
 EVENTO_GOAL_PVS = 40
 EVENTO_NOMBRE = "Evento 40 PVs"
-EVENTO_STATUS = "active"  # active | ended | none
+EVENTO_STATUS = "none"  # active | ended | none
 EVENTO_TIPO = "end"  # end | ranking | custom
 EVENTO_RECOMPENSAS = ""
 EVENTO_REGLAS = ""
@@ -2038,7 +2045,8 @@ async def limpiar_mensajes_duplicados_por_titulo(
 
 def is_staff_member(member: discord.Member) -> bool:
     return (
-        member.guild_permissions.administrator
+        any(r.id == ROLE_STAFF_ID for r in member.roles)
+        or member.guild_permissions.administrator
         or member.guild_permissions.manage_guild
         or member.guild_permissions.manage_messages
     )
@@ -3622,7 +3630,6 @@ async def ranking_automatico():
     await actualizar_panel_cumpleanos()
     await anunciar_cumpleanos_del_dia()
     await actualizar_panel_funciones()
-    await evaluar_minimos_semana_anterior()
     try:
         key = f"backup_done_{local_date_str()}"
         if not get_progress_value(key, ""):
@@ -6421,6 +6428,52 @@ def crear_backup_db(motivo: str = "manual") -> str | None:
         return None
 
 
+def _quien_ve(channel, grupos) -> list[str]:
+    return [label for label, role in grupos if role and channel.permissions_for(role).view_channel]
+
+
+@bot.command(name="auditarpermisos")
+@commands.has_permissions(administrator=True)
+async def auditarpermisos(ctx):
+    """Solo lectura: muestra quién puede VER cada canal. No cambia nada."""
+    g = ctx.guild
+    grupos = [
+        ("Todos", g.default_role),
+        ("Invitados", g.get_role(ROLE_INVITADO_ID)),
+        ("ECR", g.get_role(ROLE_ECR_ID)),
+        ("Staff", g.get_role(ROLE_STAFF_ID)),
+    ]
+    faltan = [label for label, role in grupos if role is None]
+    lineas, alertas = [], 0
+    for cat, canales in g.by_category():
+        cat_nombre = cat.name if cat else "(sin categoría)"
+        lineas.append(f"\n**{cat_nombre}**")
+        es_staff = "staff" in cat_nombre.lower()
+        es_invitados = "invitad" in cat_nombre.lower()
+        for ch in canales:
+            ven = _quien_ve(ch, grupos)
+            avisos = []
+            if es_staff and any(x in ven for x in ("Todos", "Invitados", "ECR")):
+                avisos.append("⚠️ canal de staff visible fuera del staff")
+            if not es_invitados and ("Todos" in ven or "Invitados" in ven):
+                avisos.append("⚠️ visible para invitados")
+            if cat and not ch.permissions_synced:
+                avisos.append("🔧 no sincronizado con la categoría")
+            alertas += sum(a.startswith("⚠️") for a in avisos)
+            lineas.append(f"`{ch.name}` → {' · '.join(ven) or 'solo admins'}" + (f"  {' · '.join(avisos)}" if avisos else ""))
+    cabecera = f"🔍 **Auditoría de permisos** (solo lectura) · alertas: **{alertas}**"
+    if faltan:
+        cabecera += f"\n⚠️ Roles no encontrados: {', '.join(faltan)}"
+    bloque = cabecera
+    for linea in lineas:
+        if len(bloque) + len(linea) + 1 > 1900:
+            await ctx.send(bloque)
+            bloque = ""
+        bloque += "\n" + linea
+    if bloque:
+        await ctx.send(bloque)
+
+
 @bot.command(name="backup")
 @commands.has_permissions(administrator=True)
 async def backup_cmd(ctx):
@@ -6605,7 +6658,6 @@ async def on_ready():
     await actualizar_panel_cumpleanos()
     await anunciar_cumpleanos_del_dia()
     await actualizar_panel_funciones()
-    await evaluar_minimos_semana_anterior()
 
 # ===============================
 # ERROR GLOBAL
