@@ -6885,6 +6885,106 @@ async def encuestaclan(ctx, modo: str = "prueba"):
     await ctx.reply("Uso: `!encuestaclan` (prueba) · `!encuestaclan enviar` · `!encuestaclan estado`", mention_author=False)
 
 
+# ===============================
+# LIMPIEZA DE MENSAJES REPETIDOS DEL BOT
+# ===============================
+def _firma_mensaje(msg: discord.Message) -> str:
+    if msg.embeds:
+        e = msg.embeds[0]
+        campos = "|".join(f"{f.name}:{f.value}" for f in e.fields)
+        return f"E|{e.title}|{e.description}|{campos}"
+    return f"T|{msg.content}"
+
+
+async def analizar_repetidos(guild: discord.Guild, limite: int = 300) -> dict[discord.TextChannel, list[discord.Message]]:
+    """Solo mensajes DEL BOT. Conserva los paneles registrados y las revisiones de staff;
+    marca para borrar paneles viejos sin registrar y copias exactas (deja la más nueva)."""
+    cursor.execute("SELECT message_id FROM mensajes_fijos")
+    proteger = {int(r["message_id"]) for r in cursor.fetchall() if r["message_id"]}
+    cursor.execute("SELECT review_message_id FROM end_requests WHERE review_message_id IS NOT NULL")
+    proteger |= {int(r["review_message_id"]) for r in cursor.fetchall()}
+    canal_encuesta = int(get_progress_value("encuesta_canal_id", "0") or 0)
+
+    resultado = {}
+    for ch in guild.text_channels:
+        if ch.id == canal_encuesta or (ch.category and "ticket" in ch.category.name.lower()):
+            continue
+        perms = ch.permissions_for(guild.me)
+        if not (perms.view_channel and perms.read_message_history and perms.manage_messages):
+            continue
+        vistos, borrar = set(), []
+        try:
+            async for msg in ch.history(limit=limite):  # de más nuevo a más viejo
+                if msg.author.id != bot.user.id or msg.id in proteger or msg.pinned:
+                    continue
+                if msg.components or msg.content == "Cargando...":
+                    borrar.append(msg)  # panel viejo que el bot ya no usa
+                    continue
+                firma = _firma_mensaje(msg)
+                if firma in vistos:
+                    borrar.append(msg)  # copia exacta de uno más nuevo
+                else:
+                    vistos.add(firma)
+        except discord.HTTPException as ex:
+            print(f"⚠️ Limpieza: no pude leer {ch.name}: {ex}")
+            continue
+        if borrar:
+            resultado[ch] = borrar
+    return resultado
+
+
+class LimpiezaConfirmarView(discord.ui.View):
+    def __init__(self, autor_id: int, plan: dict):
+        super().__init__(timeout=180)
+        self.autor_id = autor_id
+        self.plan = plan
+
+    @discord.ui.button(label="Borrar repetidos", style=discord.ButtonStyle.danger, emoji="🧹")
+    async def borrar(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.autor_id:
+            await interaction.response.send_message("Solo quien lanzó el comando puede confirmar.", ephemeral=True)
+            return
+        self.stop()
+        await interaction.response.edit_message(content="🧹 Limpiando…", view=None)
+        ok = fallo = 0
+        for msgs in self.plan.values():
+            for msg in msgs:
+                try:
+                    await msg.delete()
+                    ok += 1
+                except discord.HTTPException:
+                    fallo += 1
+                await asyncio.sleep(0.5)
+        await interaction.edit_original_response(content=f"✅ Limpieza terminada. Borrados: **{ok}**" + (f" · no se pudieron borrar: {fallo}" if fallo else ""))
+
+    @discord.ui.button(label="Cancelar", style=discord.ButtonStyle.secondary)
+    async def cancelar(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.autor_id:
+            await interaction.response.send_message("Solo quien lanzó el comando puede cancelar.", ephemeral=True)
+            return
+        self.stop()
+        await interaction.response.edit_message(content="Cancelado. No se borró nada.", view=None)
+
+
+@bot.command(name="limpiarservidor")
+@commands.has_permissions(administrator=True)
+async def limpiarservidor(ctx):
+    """Busca mensajes repetidos del bot en todo el servidor y pide confirmación antes de borrar."""
+    aviso = await ctx.reply("🔎 Revisando todos los canales…", mention_author=False)
+    plan = await analizar_repetidos(ctx.guild)
+    total = sum(len(v) for v in plan.values())
+    if not total:
+        await aviso.edit(content="✨ No hay mensajes repetidos del bot. Todo limpio.")
+        return
+    lineas = [f"• {ch.mention}: **{len(msgs)}**" for ch, msgs in sorted(plan.items(), key=lambda x: x[0].position)]
+    texto = (
+        f"🧹 Encontré **{total}** mensajes del bot repetidos o viejos:\n" + "\n".join(lineas)
+        + "\n\nSolo toco mensajes del bot: los paneles actuales, las revisiones de staff, los fijados, "
+        "los tickets y las respuestas de la encuesta se conservan. ¿Borro?"
+    )
+    await aviso.edit(content=texto[:1990], view=LimpiezaConfirmarView(ctx.author.id, plan))
+
+
 def _quien_ve(channel, grupos) -> list[str]:
     return [label for label, role in grupos if role and channel.permissions_for(role).view_channel]
 
