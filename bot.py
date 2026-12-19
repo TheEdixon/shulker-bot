@@ -6457,6 +6457,7 @@ ENCUESTA_DECISIONES = {
     "sigo": ("✅ Se compromete", 0x2ECC71),
     "dudas": ("🤔 Tiene dudas", 0xF1C40F),
     "nosigo": ("❌ No sigue", 0xE74C3C),
+    "invitado": ("🧳 Se queda como invitado", 0x3498DB),
 }
 
 
@@ -6658,6 +6659,83 @@ class EncuestaNoSigoModal(discord.ui.Modal, title="No voy a seguir"):
         ))
 
 
+async def pasar_a_invitado(user: discord.abc.User) -> tuple[list[str], list[str], str | None]:
+    """Quita todos los roles que el bot puede quitar y deja solo Invitado.
+    Devuelve (quitados, no_quitados, error)."""
+    guild = guild_encuesta()
+    if not guild:
+        return [], [], "no encontré el servidor"
+    invitado = guild.get_role(ROLE_INVITADO_ID)
+    if not invitado:
+        return [], [], "no existe el rol Invitado"
+    try:
+        member = guild.get_member(user.id) or await guild.fetch_member(user.id)
+    except discord.NotFound:
+        return [], [], "ya no está en el servidor"
+    tope = guild.me.top_role
+    candidatos = [r for r in member.roles if r != guild.default_role and r.id != ROLE_INVITADO_ID]
+    quitar = [r for r in candidatos if not r.managed and r < tope]
+    no_quitar = [r.name for r in candidatos if r not in quitar]  # roles de boost/bots o por encima del bot
+    try:
+        if quitar:
+            await member.remove_roles(*quitar, reason="Encuesta: eligió quedarse como invitado")
+        if invitado not in member.roles:
+            await member.add_roles(invitado, reason="Encuesta: eligió quedarse como invitado")
+    except discord.HTTPException as ex:
+        return [], no_quitar, f"Discord rechazó el cambio de roles: {ex}"
+    return [r.name for r in quitar], no_quitar, None
+
+
+class EncuestaInvitadoModal(discord.ui.Modal, title="Quedarme como invitado"):
+    motivo = discord.ui.TextInput(
+        label="¿Por qué prefieres quedarte como invitado?",
+        style=discord.TextStyle.paragraph,
+        required=False,
+        max_length=800,
+        placeholder="Opcional",
+    )
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await interaction.response.defer(thinking=True)
+        quitados, no_quitados, error = await pasar_a_invitado(interaction.user)
+        respuestas = {
+            "💬 Motivo": self.motivo.value,
+            "🧹 Roles quitados": ", ".join(quitados) or "ninguno",
+        }
+        if no_quitados:
+            respuestas["⚠️ Roles que el bot no pudo quitar"] = ", ".join(no_quitados)
+        if error:
+            respuestas["❌ Error"] = error
+        actualizada = guardar_respuesta_encuesta(interaction.user, "invitado", respuestas)
+        if error:
+            texto = (
+                "✅ **Respuesta recibida y aceptada.**\n"
+                "No pude cambiar tus roles automáticamente, pero el dueño del clan ya fue avisado y lo hará a mano."
+            )
+        else:
+            texto = (
+                "✅ **Respuesta recibida y aceptada.**\n"
+                "Desde ahora quedas como **Invitado** en ENDCORE TEAM. Sigues siendo bienvenido en la sección de invitados, "
+                "y si algún día quieres volver al team, solo habla con el staff."
+            )
+        await interaction.followup.send(texto)
+        await enviar_respuesta_al_dueno(interaction.user, "invitado", respuestas, actualizada)
+
+
+class EncuestaInvitadoConfirmarView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=300)
+
+    @discord.ui.button(label="Sí, quedarme como invitado", style=discord.ButtonStyle.primary, emoji="🧳")
+    async def confirmar(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(EncuestaInvitadoModal())
+
+    @discord.ui.button(label="Cancelar", style=discord.ButtonStyle.secondary)
+    async def cancelar(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.stop()
+        await interaction.response.edit_message(content="Listo, no se cambió nada. Puedes elegir otra opción arriba.", view=None)
+
+
 class EncuestaDecisionView(discord.ui.View):
     """Botones persistentes del DM (siguen funcionando tras reiniciar el bot)."""
 
@@ -6675,6 +6753,14 @@ class EncuestaDecisionView(discord.ui.View):
     @discord.ui.button(label="No voy a seguir", style=discord.ButtonStyle.danger, emoji="❌", custom_id="encuesta_nosigo_v1")
     async def nosigo(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.send_modal(EncuestaNoSigoModal())
+
+    @discord.ui.button(label="Quedarme como invitado", style=discord.ButtonStyle.primary, emoji="🧳", custom_id="encuesta_invitado_v1")
+    async def invitado(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_message(
+            "⚠️ **Antes de confirmar:** se te quitarán **todos tus roles** del team y quedarás solo con el rol **Invitado** "
+            "(solo verás la sección de invitados). ¿Seguro?",
+            view=EncuestaInvitadoConfirmarView(),
+        )
 
 
 def destinatarios_encuesta(guild: discord.Guild) -> list[discord.Member]:
@@ -6789,7 +6875,7 @@ async def encuestaclan(ctx, modo: str = "prueba"):
         txt = (
             f"📊 **Encuesta nueva etapa**\n"
             f"Enviadas: **{envios.get('sent', 0)}** · DMs cerrados: **{envios.get('failed', 0)}**\n"
-            f"✅ Se comprometen: **{resp.get('sigo', 0)}** · 🤔 Dudas: **{resp.get('dudas', 0)}** · ❌ No siguen: **{resp.get('nosigo', 0)}**\n"
+            f"✅ Se comprometen: **{resp.get('sigo', 0)}** · 🤔 Dudas: **{resp.get('dudas', 0)}** · ❌ No siguen: **{resp.get('nosigo', 0)}** · 🧳 Invitados: **{resp.get('invitado', 0)}**\n"
             f"⏳ Sin responder ({len(sin)}): {', '.join(sin[:40]) or '—'}\n"
             f"🔒 DMs cerrados ({len(cerrados)}): {', '.join(cerrados[:40]) or '—'}"
         )
