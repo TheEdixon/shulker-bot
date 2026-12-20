@@ -284,6 +284,8 @@ class ShulkerBot(commands.Bot):
         self.add_view(StatsPanelView())
         self.add_view(BirthdayPanelView())
         self.add_view(LaboresPanelView())
+        self.add_view(ReporteLaborPanelView())
+        self.add_dynamic_items(ReporteAccion)
         self.add_view(EncuestaDecisionView())
         print("✅ Vistas persistentes registradas en setup_hook")
 
@@ -1763,6 +1765,279 @@ async def setpa(ctx, clave: str, valor: int):
     db.commit()
     await ctx.reply(f"✅ `{clave}` ahora vale **{valor}**.", mention_author=False)
     await actualizar_panel_labores()
+
+
+# ===============================
+# REPORTES DE LABOR (captura + revisión del staff)
+# ===============================
+cursor.execute("""
+CREATE TABLE IF NOT EXISTS reportes_labor (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    username TEXT,
+    labor TEXT NOT NULL,
+    descripcion TEXT,
+    puesto INTEGER,
+    status TEXT NOT NULL DEFAULT 'pending',
+    tamano TEXT,
+    puntos INTEGER,
+    review_message_id INTEGER,
+    reviewed_by INTEGER,
+    reviewed_at TEXT,
+    created_at TEXT NOT NULL
+)
+""")
+db.commit()
+
+LABORES_REPORTABLES = [k for k, v in LABORES.items() if v[3] in ("reporte", "pase")]
+TAMANOS = {"pequeno": "Pequeño", "mediano": "Mediano", "grande": "Grande"}
+
+
+def pa_por_puesto(puesto: int | None) -> int:
+    if puesto and 1 <= puesto <= 10:
+        return pa_valor(f"pase_top{puesto}")
+    return pa_valor("pase_participacion")
+
+
+def construir_embed_reporte(row, estado: str | None = None) -> discord.Embed:
+    emoji, nombre, _, modo = LABORES[row["labor"]]
+    colores = {"pending": 0xF1C40F, "approved": 0x2ECC71, "rejected": 0xE74C3C}
+    e = discord.Embed(
+        title=f"{emoji} Reporte #{row['id']} · {nombre}",
+        description=row["descripcion"] or "—",
+        color=colores.get(row["status"], 0xF1C40F),
+    )
+    e.add_field(name="Miembro", value=f"<@{row['user_id']}>", inline=True)
+    if modo == "pase":
+        puesto = row["puesto"]
+        e.add_field(name="Puesto en el top", value=f"Top {puesto}" if puesto else "Fuera del top 10", inline=True)
+        e.add_field(name="PA si se aprueba", value=f"`{pa_por_puesto(puesto)}`", inline=True)
+    e.add_field(name="Estado", value=estado or "🟡 Pendiente de revisión", inline=False)
+    e.set_footer(text=f"ENDCORE TEAM · reporte de labor #{row['id']}")
+    return e
+
+
+class ReporteLaborModal(discord.ui.Modal, title="📸 Reportar labor"):
+    def __init__(self, labores_usuario: list[str]):
+        super().__init__()
+        opciones = [
+            discord.SelectOption(label=LABORES[k][1], value=k, emoji=LABORES[k][0])
+            for k in labores_usuario
+        ]
+        self.labor = discord.ui.Select(options=opciones, min_values=1, max_values=1, placeholder="Elige la labor")
+        self.descripcion = discord.ui.TextInput(
+            style=discord.TextStyle.paragraph, max_length=600,
+            placeholder="Ej: decoré la entrada norte con faroles y vegetación",
+        )
+        self.puesto = discord.ui.TextInput(
+            required=False, max_length=2, placeholder="Solo pases: 1 a 10. Vacío si no entraste al top",
+        )
+        self.captura = discord.ui.FileUpload(min_values=1, max_values=3)
+        self.add_item(discord.ui.Label(text="Labor", component=self.labor))
+        self.add_item(discord.ui.Label(text="¿Qué hiciste?", component=self.descripcion))
+        self.add_item(discord.ui.Label(text="Puesto en el top del pase", component=self.puesto))
+        self.add_item(discord.ui.Label(text="Captura de evidencia", description="Hasta 3 imágenes", component=self.captura))
+
+    async def on_submit(self, interaction: discord.Interaction):
+        labor = self.labor.values[0]
+        puesto = None
+        if LABORES[labor][3] == "pase" and self.puesto.value.strip():
+            try:
+                puesto = int(self.puesto.value.strip())
+            except ValueError:
+                await interaction.response.send_message("❌ El puesto debe ser un número del 1 al 10.", ephemeral=True)
+                return
+            if not 1 <= puesto <= 10:
+                puesto = None
+        imagenes = [a for a in self.captura.values if (a.content_type or "").startswith("image/")]
+        if not imagenes:
+            await interaction.response.send_message("❌ La evidencia debe ser una imagen.", ephemeral=True)
+            return
+        review = bot.get_channel(END_APORTE_REVIEW_CHANNEL_ID)
+        if not review:
+            await interaction.response.send_message("❌ No encontré el canal de revisiones. Avisa al staff.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        cursor.execute(
+            "INSERT INTO reportes_labor (user_id, username, labor, descripcion, puesto, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (interaction.user.id, interaction.user.display_name, labor, self.descripcion.value, puesto, local_now().isoformat()),
+        )
+        rid = cursor.lastrowid
+        db.commit()
+        cursor.execute("SELECT * FROM reportes_labor WHERE id = ?", (rid,))
+        row = cursor.fetchone()
+        archivos = [await a.to_file() for a in imagenes]
+        embed = construir_embed_reporte(row)
+        embed.set_image(url=f"attachment://{archivos[0].filename}")
+        msg = await review.send(embed=embed, files=archivos, view=vista_revision_reporte(rid, LABORES[labor][3]))
+        cursor.execute("UPDATE reportes_labor SET review_message_id = ? WHERE id = ?", (msg.id, rid))
+        db.commit()
+        await interaction.followup.send(
+            f"✅ **Reporte #{rid} enviado.** El staff lo revisará y te llegará un aviso con tus PA.", ephemeral=True
+        )
+
+
+class ReporteAccion(discord.ui.DynamicItem[discord.ui.Button], template=r"rl:(?P<rid>\d+):(?P<acc>[a-z]+)"):
+    """Botones de revisión que siguen funcionando aunque el bot se reinicie."""
+
+    ETIQUETAS = {
+        "pequeno": ("Pequeño", discord.ButtonStyle.secondary),
+        "mediano": ("Mediano", discord.ButtonStyle.primary),
+        "grande": ("Grande", discord.ButtonStyle.success),
+        "aprobar": ("Aprobar", discord.ButtonStyle.success),
+        "rechazar": ("Rechazar", discord.ButtonStyle.danger),
+    }
+
+    def __init__(self, rid: int, acc: str):
+        label, style = self.ETIQUETAS[acc]
+        if acc in TAMANOS:
+            label = f"{label} · {pa_valor(acc)} PA"
+        super().__init__(discord.ui.Button(label=label, style=style, custom_id=f"rl:{rid}:{acc}"))
+        self.rid, self.acc = rid, acc
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):
+        return cls(int(match["rid"]), match["acc"])
+
+    async def callback(self, interaction: discord.Interaction):
+        if not isinstance(interaction.user, discord.Member) or not is_staff_member(interaction.user):
+            await interaction.response.send_message("🔒 Solo el staff puede revisar reportes.", ephemeral=True)
+            return
+        cursor.execute("SELECT * FROM reportes_labor WHERE id = ?", (self.rid,))
+        row = cursor.fetchone()
+        if not row or row["status"] != "pending":
+            await interaction.response.send_message("ℹ️ Este reporte ya fue revisado.", ephemeral=True)
+            return
+        if self.acc == "rechazar":
+            await interaction.response.send_modal(RechazoReporteModal(self.rid))
+            return
+        puntos = pa_por_puesto(row["puesto"]) if self.acc == "aprobar" else pa_valor(self.acc)
+        await resolver_reporte(interaction, row, "approved", puntos, self.acc, None)
+
+
+class RechazoReporteModal(discord.ui.Modal, title="Rechazar reporte"):
+    motivo = discord.ui.TextInput(label="Motivo (lo verá el miembro)", style=discord.TextStyle.paragraph, max_length=300)
+
+    def __init__(self, rid: int):
+        super().__init__()
+        self.rid = rid
+
+    async def on_submit(self, interaction: discord.Interaction):
+        cursor.execute("SELECT * FROM reportes_labor WHERE id = ?", (self.rid,))
+        row = cursor.fetchone()
+        if not row or row["status"] != "pending":
+            await interaction.response.send_message("ℹ️ Este reporte ya fue revisado.", ephemeral=True)
+            return
+        await resolver_reporte(interaction, row, "rejected", 0, None, self.motivo.value)
+
+
+async def resolver_reporte(interaction: discord.Interaction, row, status: str, puntos: int, tamano: str | None, motivo: str | None):
+    cursor.execute(
+        "UPDATE reportes_labor SET status = ?, puntos = ?, tamano = ?, reviewed_by = ?, reviewed_at = ? "
+        "WHERE id = ? AND status = 'pending'",
+        (status, puntos, tamano, interaction.user.id, local_now().isoformat(), row["id"]),
+    )
+    if cursor.rowcount == 0:
+        db.commit()
+        await interaction.response.send_message("ℹ️ Otro miembro del staff ya lo revisó.", ephemeral=True)
+        return
+    db.commit()
+    emoji, nombre, _, _ = LABORES[row["labor"]]
+    if status == "approved":
+        detalle = TAMANOS.get(tamano) or (f"Top {row['puesto']}" if row["puesto"] else "participación")
+        sumar_pa(row["user_id"], row["username"], puntos, "reporte", labor=row["labor"],
+                 ref=f"reporte#{row['id']}", motivo=f"{nombre} · {detalle}", actor_id=interaction.user.id)
+        estado = f"✅ Aprobado por {interaction.user.mention} · **+{puntos} PA** ({detalle})"
+        aviso = f"{emoji} **+{puntos} PA** por tu reporte de **{nombre}** ({detalle}). ¡Gracias por aportar!"
+    else:
+        estado = f"❌ Rechazado por {interaction.user.mention} · {motivo}"
+        aviso = f"❌ Tu reporte #{row['id']} de **{nombre}** fue rechazado: {motivo}"
+    cursor.execute("SELECT * FROM reportes_labor WHERE id = ?", (row["id"],))
+    nuevo = cursor.fetchone()
+    embed = construir_embed_reporte(nuevo, estado)
+    if interaction.message and interaction.message.embeds and interaction.message.embeds[0].image:
+        embed.set_image(url=interaction.message.embeds[0].image.url)
+    await interaction.response.edit_message(embed=embed, view=None)
+    await log_staff_action(f"reporte_{status}", row["id"], row["user_id"], row["username"],
+                           interaction.user.id, str(interaction.user), puntos, motivo)
+    member = interaction.guild.get_member(row["user_id"]) if interaction.guild else None
+    if member:
+        try:
+            await member.send(aviso)
+        except discord.HTTPException:
+            pass
+        if status == "approved":
+            await actualizar_rango(member)
+
+
+def vista_revision_reporte(rid: int, modo: str) -> discord.ui.View:
+    v = discord.ui.View(timeout=None)
+    acciones = ["aprobar", "rechazar"] if modo == "pase" else ["pequeno", "mediano", "grande", "rechazar"]
+    for acc in acciones:
+        v.add_item(ReporteAccion(rid, acc))
+    return v
+
+
+class ReporteLaborPanelView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Reportar labor", style=discord.ButtonStyle.primary, emoji="📸", custom_id="reporte_labor_btn_v1")
+    async def reportar(self, interaction: discord.Interaction, button: discord.ui.Button):
+        mias = [k for k in get_labores(interaction.user.id) if k in LABORES_REPORTABLES]
+        if not mias:
+            await interaction.response.send_message(
+                "ℹ️ Primero elige una labor que se reporte (pases, decoración, expansión, parcelas o eventos) "
+                "en el panel 🎯 de labores. La End se cuenta sola, no hace falta reportarla.",
+                ephemeral=True,
+            )
+            return
+        await interaction.response.send_modal(ReporteLaborModal(mias))
+
+
+def construir_embed_panel_reportes() -> discord.Embed:
+    e = discord.Embed(
+        title="📸 Reportar labor",
+        description=(
+            "¿Hiciste algo por la isla? Repórtalo y gana PA.\n\n"
+            "**1.** Pulsa **Reportar labor**\n"
+            "**2.** Elige la labor, cuenta qué hiciste y sube la captura\n"
+            "**3.** El staff lo revisa y te llega un aviso con tus PA"
+        ),
+        color=0x9B59B6,
+    )
+    e.add_field(
+        name="🎨 Decoración · 🏗️ Expansión · 🗺️ Parcelas · 🎉 Eventos",
+        value=f"Pequeño `{pa_valor('pequeno')}` · Mediano `{pa_valor('mediano')}` · Grande `{pa_valor('grande')}` PA",
+        inline=False,
+    )
+    e.add_field(
+        name="🎟️ Pases · ⛏️ minería y ⚔️ mobs",
+        value=(
+            f"Top 1 `{pa_valor('pase_top1')}` · Top 2 `{pa_valor('pase_top2')}` · Top 3 `{pa_valor('pase_top3')}` · "
+            f"Top 10 `{pa_valor('pase_top10')}` · participación `{pa_valor('pase_participacion')}` PA\n"
+            "*Repórtalo al terminar el pase con la captura del top.*"
+        ),
+        inline=False,
+    )
+    e.add_field(name="🧱 La End no se reporta aquí", value="Se cuenta sola al registrar shulkers o End aportada.", inline=False)
+    e.set_footer(text="ENDCORE TEAM · reportar algo falso quita tus PA")
+    return e
+
+
+async def actualizar_panel_reportes():
+    try:
+        guild = bot.guilds[0] if bot.guilds else None
+        if not guild:
+            return
+        channel = await canal_sistema(guild, "reportar_labor", "📸・reportar-labor", "registros")
+        if not channel:
+            return
+        msg = await obtener_mensaje_fijo(channel, "panel_reporte_labor")
+        await msg.edit(content=None, embed=construir_embed_panel_reportes(), view=ReporteLaborPanelView())
+        print("✅ Panel de reportes de labor actualizado")
+    except Exception as e:
+        print(f"❌ Error en actualizar_panel_reportes: {e}")
 
 
 async def obtener_mensaje_fijo(channel: discord.TextChannel, tipo: str):
@@ -6361,6 +6636,7 @@ async def on_ready():
 
     await publicar_boton_shulker()
     await publicar_boton_end_aportada()
+    await actualizar_panel_reportes()
     await publicar_panel_estadisticas()
     await actualizar_todos_los_ranking()
     await actualizar_panel_progreso()
