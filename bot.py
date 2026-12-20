@@ -43,12 +43,12 @@ STOCK_CHANNEL_ID = 1534806401606484149
 BIRTHDAY_CHANNEL_ID = 1534821447141294080
 
 # ===============================
-# FUNCIONES DEL TEAM (multi-rol)
+# LABORES DEL TEAM (cada miembro elige hasta 2)
 # ===============================
-FUNCIONES_CHANNEL_ID = 1535185391727157398
-ROLE_MINERO_ID = 1535184004721156166
-ROLE_OBRERO_ID = 1535184284938149888
-ROLE_CONSTRUCTOR_ID = 1535184214448799864
+FUNCIONES_CHANNEL_ID = 1535185391727157398  # canal ⛏️・elige-tu-funcion (panel de labores)
+ROLE_MINERO_ID = 1535184004721156166        # se reutiliza como "Aportador de End"
+ROLE_OBRERO_ID = 1535184284938149888        # se reutiliza como "Colocador de End"
+ROLE_CONSTRUCTOR_ID = 1535184214448799864   # se reutiliza como "Expansión"
 
 # Canal público de reglas del team (pon el ID real de #reglas)
 RULES_CHANNEL_ID = 1462316362004434978
@@ -60,22 +60,44 @@ ROLE_STAFF_ID = 1482258859635511407     # aprueba revisiones / ECR
 ROLE_ECR_ID = 1468591940391014440       # miembro del team: acceso a lo básico
 ROLE_INVITADO_ID = 1568095795524407440  # solo ve la sección INVITADOS
 
-# key -> (role_id, emoji, label, descripcion)
-FUNCIONES_TEAM = {
-    "minero": (ROLE_MINERO_ID, "⛏️", "Minero", "Farmea y aporta End"),
-    "obrero": (ROLE_OBRERO_ID, "🧱", "Obrero", "Coloca End en las islas"),
-    "constructor": (ROLE_CONSTRUCTOR_ID, "🏗️", "Constructor", "Construye en las islas"),
+# key -> (emoji, nombre, descripción, modo)   modo: auto | reporte | pase
+LABORES = {
+    "colocador": ("🧱", "Colocador de End", "Coloca End en las islas", "auto"),
+    "aportador": ("⛏️", "Aportador de End", "Farmea End y la aporta al almacén", "auto"),
+    "pases_mineria": ("🎟️", "Pases · Minería", "Compite en el top de bloques minados del pase", "pase"),
+    "pases_mobs": ("⚔️", "Pases · Mobs", "Compite en el top de mobs en mazmorra del pase", "pase"),
+    "decoracion": ("🎨", "Decoración", "Decora y le da vida a la isla", "reporte"),
+    "expansion": ("🏗️", "Expansión", "Construye y expande la isla", "reporte"),
+    "parcelas": ("🗺️", "Parcelas", "Ordena y planifica las parcelas a llenar", "reporte"),
+    "eventos": ("🎉", "Eventos", "Planifica eventos para el team", "reporte"),
 }
+LABORES_ROLES_EXISTENTES = {
+    "colocador": ROLE_OBRERO_ID,
+    "aportador": ROLE_MINERO_ID,
+    "expansion": ROLE_CONSTRUCTOR_ID,
+}
+MAX_LABORES = 2
 
-# Mínimos semanales (1 PV = 27 shulkers)
-MIN_SHULKERS_MINERO_SEMANA = 27   # 1 PV End APORTADA
-MIN_SHULKERS_OBRERO_SEMANA = 27   # 1 PV End COLOCADA (principal+secundaria)
-MAX_STRIKES_FUNCION = 3           # 3ª semana sin cumplir → restringido
-ROLE_RESTRINGIDO_ID = 0           # opcional; 0 = solo marca en DB
-# Al elegir Minero/Obrero no pueden quitarse el rol N días (anti-evasión del mínimo)
-FUNCION_LOCK_DAYS = 8
-# Mínimos solo cuentan semanas que TERMINEN en o después de esta fecha
-MINIMOS_ACTIVE_FROM = date(2026, 8, 10)
+# (key, emoji, nombre, PA mínimos, color)
+RANGOS = [
+    ("recluta", "🌱", "Recluta", 0, 0x95A5A6),
+    ("miembro", "🪨", "Miembro", 150, 0x2ECC71),
+    ("veterano", "⚒️", "Veterano", 600, 0x3498DB),
+    ("elite", "💎", "Élite", 1500, 0x9B59B6),
+    ("leyenda", "👑", "Leyenda", 3500, 0xF1C40F),
+]
+
+# Valores por defecto de los PA (se cambian con !setpa sin tocar código)
+PA_DEFAULTS = {
+    "shulkers_por_pa": 2,   # 1 PA cada 2 shulkers (colocados o aportados)
+    "pequeno": 10,
+    "mediano": 30,
+    "grande": 60,
+    "evento": 50,
+    "pase_participacion": 20,
+    "pase_top1": 250, "pase_top2": 200, "pase_top3": 170, "pase_top4": 140, "pase_top5": 120,
+    "pase_top6": 100, "pase_top7": 85, "pase_top8": 70, "pase_top9": 60, "pase_top10": 50,
+}
 
 # ===============================
 # EMOJIS DEL SERVIDOR
@@ -261,7 +283,7 @@ class ShulkerBot(commands.Bot):
         self.add_view(EndReviewView())
         self.add_view(StatsPanelView())
         self.add_view(BirthdayPanelView())
-        self.add_view(FuncionesPanelView())
+        self.add_view(LaboresPanelView())
         self.add_view(EncuestaDecisionView())
         print("✅ Vistas persistentes registradas en setup_hook")
 
@@ -1259,665 +1281,488 @@ async def anunciar_cumpleanos_del_dia():
 
 
 # ===============================
-# FUNCIONES DEL TEAM (Minero / Obrero / Constructor)
+# LABORES + PUNTOS DE APORTE (PA) + RANGOS
 # ===============================
-def get_user_functions(user_id: int) -> list[str]:
-    cursor.execute(
-        "SELECT funcion FROM member_functions WHERE user_id = ? ORDER BY funcion",
-        (user_id,)
-    )
-    return [r["funcion"] for r in cursor.fetchall()]
+cursor.execute("""
+CREATE TABLE IF NOT EXISTS labores_miembro (
+    user_id INTEGER NOT NULL,
+    labor TEXT NOT NULL,
+    desde TEXT NOT NULL,
+    PRIMARY KEY (user_id, labor)
+)
+""")
+cursor.execute("""
+CREATE TABLE IF NOT EXISTS puntos (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    username TEXT,
+    cantidad INTEGER NOT NULL,
+    fuente TEXT NOT NULL,
+    labor TEXT,
+    ref TEXT,
+    motivo TEXT,
+    actor_id INTEGER,
+    created_at TEXT NOT NULL
+)
+""")
+cursor.execute("CREATE INDEX IF NOT EXISTS idx_puntos_user ON puntos(user_id)")
+cursor.execute("CREATE INDEX IF NOT EXISTS idx_puntos_fecha ON puntos(created_at)")
+db.commit()
 
 
-def set_user_function(
-    user_id: int,
-    username: str,
-    funcion: str,
-    active: bool,
-    lock_days: int | None = None,
-):
-    if active:
-        locked_until = None
-        if lock_days and lock_days > 0:
-            locked_until = (
-                utc_now() + timedelta(days=int(lock_days))
-            ).isoformat()
-        cursor.execute("""
-            INSERT OR REPLACE INTO member_functions
-            (user_id, username, funcion, assigned_at, locked_until)
-            VALUES (?, ?, ?, ?, ?)
-        """, (user_id, username, funcion, local_datetime_str(), locked_until))
-    else:
-        cursor.execute(
-            "DELETE FROM member_functions WHERE user_id = ? AND funcion = ?",
-            (user_id, funcion)
-        )
-    db.commit()
-
-
-def get_function_lock_remaining(user_id: int, funcion: str) -> int:
-    """Segundos restantes de bloqueo para no quitar el rol. 0 = libre."""
-    cursor.execute(
-        "SELECT locked_until FROM member_functions WHERE user_id = ? AND funcion = ?",
-        (user_id, funcion)
-    )
-    row = cursor.fetchone()
-    if not row:
-        return 0
+def pa_valor(clave: str) -> int:
     try:
-        locked = row["locked_until"]
-    except (KeyError, IndexError, TypeError):
-        return 0
-    if not locked:
-        return 0
-    exp = parse_iso_datetime(locked)
-    if not exp:
-        return 0
-    # asegurar comparable con utc_now()
-    if exp.tzinfo is None:
-        exp = exp.replace(tzinfo=UTC_TZ)
-    restante = int((exp - utc_now()).total_seconds())
-    return max(0, restante)
+        return int(get_progress_value(f"pa_{clave}", str(PA_DEFAULTS[clave])))
+    except ValueError:
+        return PA_DEFAULTS[clave]
 
 
-def format_duration(seconds: int) -> str:
-    seconds = max(0, int(seconds))
-    d = seconds // 86400
-    h = (seconds % 86400) // 3600
-    m = (seconds % 3600) // 60
-    if d > 0:
-        return f"{d}d {h}h"
-    if h > 0:
-        return f"{h}h {m}m"
-    return f"{m}m"
+def pa_desde() -> str:
+    """Fecha de arranque del sistema de PA: lo registrado antes no suma puntos."""
+    v = get_progress_value("pa_desde", "")
+    if not v:
+        v = local_date_str()
+        set_progress_value("pa_desde", v)
+        db.commit()
+    return v
 
 
-def texto_dm_funcion_asignada(funcion_key: str) -> str:
-    """Mensaje privado al elegir una función del team."""
-    if funcion_key not in FUNCIONES_TEAM:
-        return ""
-    emoji, label, desc = (
-        FUNCIONES_TEAM[funcion_key][1],
-        FUNCIONES_TEAM[funcion_key][2],
-        FUNCIONES_TEAM[funcion_key][3],
-    )
+def rol_labor_id(key: str) -> int:
+    return int(get_progress_value(f"rol_labor_{key}", "0") or 0) or LABORES_ROLES_EXISTENTES.get(key, 0)
 
-    base = (
-        f"{em('team')} **Función asignada — Endcore Team** {em('verify')}\n\n"
-        f"Ahora eres **{emoji} {label}**\n"
-        f"_{desc}_\n\n"
-    )
 
-    if funcion_key == "minero":
-        base += (
-            f"{em('pickaxe')} **Tu responsabilidad**\n"
-            f"{em('check')} Aportar End al team (con evidencia en End aportada)\n"
-            f"{em('check')} Mínimo semanal: **1 PV** = `{MIN_SHULKERS_MINERO_SEMANA}` shulkers **aportadas** "
-            f"(solo cuenta lo que staff apruebe)\n\n"
-            f"{em('chart')} **Cómo cuenta el bot**\n"
-            f"{em('blue')} El conteo empieza **desde que elegiste este rol**\n"
-            f"{em('blue')} Se revisa por **semana del team** (lunes → domingo)\n"
-            f"{em('blue')} Fechas/horas en **tu zona horaria** automáticamente\n"
-            f"{em('calendar')} Mínimos desde: {discord_ts(MINIMOS_ACTIVE_FROM, 'D')}\n"
-            f"{em('calendar')} Ahora: {discord_ts(None, 'F')}\n\n"
-            f"{em('lock')} **Candado del rol**\n"
-            f"{em('orange')} Bloqueado **{FUNCION_LOCK_DAYS} días** (no puedes quitártelo)\n"
-            f"{em('orange')} Se desbloquea: {discord_ts(utc_now() + timedelta(days=FUNCION_LOCK_DAYS), 'F')}\n\n"
-            f"{em('warn')} **Si no cumples**\n"
-            f"{em('xmark')} Se te quita el rol + advertencia por MD\n"
-            f"{em('xmark')} **Strike +1** (máx. {MAX_STRIKES_FUNCION})\n"
-            f"{em('headadmin')} A la **{MAX_STRIKES_FUNCION}ª** falta → **restringido** "
-            f"(posible expulsión del clan)\n"
-            f"{em('check')} Si cumples una semana, strikes de ese rol → **0**\n\n"
-            f"Progreso: `!miminimo`\n"
-            f"{em('team')} ¡Gracias por aportar al team!"
+def rol_rango_id(key: str) -> int:
+    return int(get_progress_value(f"rol_rango_{key}", "0") or 0)
+
+
+def get_labores(user_id: int) -> list[str]:
+    cursor.execute("SELECT labor FROM labores_miembro WHERE user_id = ? ORDER BY desde", (user_id,))
+    return [r["labor"] for r in cursor.fetchall() if r["labor"] in LABORES]
+
+
+def contar_labor(key: str) -> int:
+    cursor.execute("SELECT COUNT(*) AS c FROM labores_miembro WHERE labor = ?", (key,))
+    return int(cursor.fetchone()["c"])
+
+
+def total_pa(user_id: int) -> int:
+    cursor.execute("SELECT COALESCE(SUM(cantidad), 0) AS t FROM puntos WHERE user_id = ?", (user_id,))
+    return int(cursor.fetchone()["t"])
+
+
+def sumar_pa(user_id: int, username: str, cantidad: int, fuente: str, *,
+             labor: str | None = None, ref: str | None = None,
+             motivo: str | None = None, actor_id: int | None = None) -> int:
+    """Único punto de entrada para mover PA: todo queda en el historial."""
+    if cantidad:
+        cursor.execute(
+            "INSERT INTO puntos (user_id, username, cantidad, fuente, labor, ref, motivo, actor_id, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (user_id, username, int(cantidad), fuente, labor, ref, motivo, actor_id, local_now().isoformat()),
         )
-    elif funcion_key == "obrero":
-        base += (
-            f"{em('brick')} **Tu responsabilidad**\n"
-            f"{em('check')} Colocar End en las islas y registrarla\n"
-            f"{em('check')} Mínimo semanal: **1 PV** = `{MIN_SHULKERS_OBRERO_SEMANA}` shulkers **colocadas** "
-            f"(Principal + Secundaria; Evento no cuenta)\n\n"
-            f"{em('chart')} **Cómo cuenta el bot**\n"
-            f"{em('lime')} El conteo empieza **desde que elegiste este rol**\n"
-            f"{em('lime')} Se revisa por **semana del team** (lunes → domingo)\n"
-            f"{em('lime')} Fechas/horas en **tu zona horaria** automáticamente\n"
-            f"{em('calendar')} Mínimos desde: {discord_ts(MINIMOS_ACTIVE_FROM, 'D')}\n"
-            f"{em('calendar')} Ahora: {discord_ts(None, 'F')}\n\n"
-            f"{em('lock')} **Candado del rol**\n"
-            f"{em('orange')} Bloqueado **{FUNCION_LOCK_DAYS} días** (no puedes quitártelo)\n"
-            f"{em('orange')} Se desbloquea: {discord_ts(utc_now() + timedelta(days=FUNCION_LOCK_DAYS), 'F')}\n\n"
-            f"{em('warn')} **Si no cumples**\n"
-            f"{em('xmark')} Se te quita el rol + advertencia por MD\n"
-            f"{em('xmark')} **Strike +1** (máx. {MAX_STRIKES_FUNCION})\n"
-            f"{em('headadmin')} A la **{MAX_STRIKES_FUNCION}ª** falta → **restringido** "
-            f"(posible expulsión del clan)\n"
-            f"{em('check')} Si cumples una semana, strikes de ese rol → **0**\n\n"
-            f"Progreso: `!miminimo`\n"
-            f"{em('team')} ¡Gracias por construir el team con End!"
+        db.commit()
+    return total_pa(user_id)
+
+
+def sincronizar_pa_end(user_id: int, username: str) -> int:
+    """Concilia los PA de End con lo registrado (incluye restos y correcciones). Devuelve PA agregados."""
+    desde = pa_desde()
+    ratio = max(1, pa_valor("shulkers_por_pa"))
+    cursor.execute(
+        "SELECT COALESCE(SUM(total), 0) AS t FROM ("
+        " SELECT total FROM shulker WHERE user_id = ? AND fecha >= ?"
+        " UNION ALL SELECT total FROM shulker_secundaria WHERE user_id = ? AND fecha >= ?)",
+        (user_id, desde, user_id, desde),
+    )
+    colocada = int(cursor.fetchone()["t"])
+    cursor.execute(
+        "SELECT COALESCE(SUM(total), 0) AS t FROM end_aportado WHERE user_id = ? AND fecha >= ?",
+        (user_id, desde),
+    )
+    aportada = int(cursor.fetchone()["t"])
+    agregados = 0
+    for fuente, labor, shulkers in (("end_colocada", "colocador", colocada), ("end_aportada", "aportador", aportada)):
+        cursor.execute(
+            "SELECT COALESCE(SUM(cantidad), 0) AS t FROM puntos WHERE user_id = ? AND fuente = ?",
+            (user_id, fuente),
         )
-    else:  # constructor
-        base += (
-            f"{em('build')} **Tu responsabilidad**\n"
-            f"{em('check')} Construir y mejorar las islas del team\n"
-            f"{em('admin_purple')} Supervisión del **staff** (sin mínimo automático de shulkers)\n\n"
-            f"{em('blkverified')} **Sobre el rol**\n"
-            f"{em('blue')} Puedes quitarte Constructor cuando quieras\n"
-            f"{em('blue')} El staff puede pedirte avances de build\n\n"
-            f"{em('team')} ¡Gracias por levantar las islas!"
-        )
-    return base
+        diferencia = shulkers // ratio - int(cursor.fetchone()["t"])
+        if diferencia:
+            sumar_pa(user_id, username, diferencia, fuente, labor=labor, motivo=f"{shulkers} shulkers")
+            agregados += diferencia
+    return agregados
 
 
-def count_function(funcion: str) -> int:
-    cursor.execute(
-        "SELECT COUNT(*) AS c FROM member_functions WHERE funcion = ?",
-        (funcion,)
-    )
-    row = cursor.fetchone()
-    return int(row["c"] or 0)
+def rango_para(pa: int) -> tuple:
+    actual = RANGOS[0]
+    for r in RANGOS:
+        if pa >= r[3]:
+            actual = r
+    return actual
 
 
-def list_users_by_function(funcion: str):
-    cursor.execute("""
-        SELECT user_id, username, assigned_at
-        FROM member_functions
-        WHERE funcion = ?
-        ORDER BY username COLLATE NOCASE
-    """, (funcion,))
-    return cursor.fetchall()
+def siguiente_rango(pa: int) -> tuple | None:
+    return next((r for r in RANGOS if r[3] > pa), None)
 
 
-def week_id_from_date(d: date) -> str:
-    """Semana ISO (lunes-domingo), ej: 2026-W32"""
-    iso = d.isocalendar()
-    return f"{iso.year}-W{iso.week:02d}"
-
-
-def current_week_id() -> str:
-    return week_id_from_date(today_local())
-
-
-def previous_week_id() -> str:
-    return week_id_from_date(today_local() - timedelta(days=7))
-
-
-def week_date_bounds(week_id: str) -> tuple[str, str]:
-    """Devuelve (fecha_inicio, fecha_fin) inclusive YYYY-MM-DD para un week_id ISO."""
-    year_s, week_s = week_id.split("-W")
-    year, week = int(year_s), int(week_s)
-    start = date.fromisocalendar(year, week, 1)
-    end = date.fromisocalendar(year, week, 7)
-    return str(start), str(end)
-
-
-def sum_end_aportada_periodo(user_id: int, fecha_ini: str, fecha_fin: str) -> int:
-    cursor.execute("""
-        SELECT COALESCE(SUM(total), 0) AS s
-        FROM end_aportado
-        WHERE user_id = ? AND fecha >= ? AND fecha <= ?
-    """, (user_id, fecha_ini, fecha_fin))
-    return int(cursor.fetchone()["s"] or 0)
-
-
-def sum_end_colocada_periodo(user_id: int, fecha_ini: str, fecha_fin: str) -> int:
-    """Principal + secundaria (no evento)."""
-    total = 0
-    for tabla in ("shulker", "shulker_secundaria"):
-        cursor.execute(f"""
-            SELECT COALESCE(SUM(total), 0) AS s
-            FROM {tabla}
-            WHERE user_id = ? AND fecha >= ? AND fecha <= ?
-        """, (user_id, fecha_ini, fecha_fin))
-        total += int(cursor.fetchone()["s"] or 0)
-    return total
-
-
-def get_strikes(user_id: int, funcion: str) -> int:
-    cursor.execute(
-        "SELECT strikes, last_fail_week FROM function_strikes WHERE user_id = ? AND funcion = ?",
-        (user_id, funcion)
-    )
-    row = cursor.fetchone()
-    return int(row["strikes"] or 0) if row else 0
-
-
-def get_strike_row(user_id: int, funcion: str):
-    cursor.execute(
-        "SELECT strikes, last_fail_week, last_ok_week FROM function_strikes WHERE user_id = ? AND funcion = ?",
-        (user_id, funcion)
-    )
-    return cursor.fetchone()
-
-
-def set_strikes(user_id: int, funcion: str, strikes: int, fail_week: str | None = None, ok_week: str | None = None):
-    cursor.execute(
-        "SELECT strikes, last_fail_week, last_ok_week FROM function_strikes WHERE user_id = ? AND funcion = ?",
-        (user_id, funcion)
-    )
-    row = cursor.fetchone()
-    prev_fail = row["last_fail_week"] if row else None
-    prev_ok = row["last_ok_week"] if row else None
-    cursor.execute("""
-        INSERT INTO function_strikes (user_id, funcion, strikes, last_fail_week, last_ok_week, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?)
-        ON CONFLICT(user_id, funcion) DO UPDATE SET
-            strikes = excluded.strikes,
-            last_fail_week = COALESCE(excluded.last_fail_week, function_strikes.last_fail_week),
-            last_ok_week = COALESCE(excluded.last_ok_week, function_strikes.last_ok_week),
-            updated_at = excluded.updated_at
-    """, (
-        user_id,
-        funcion,
-        max(0, int(strikes)),
-        fail_week if fail_week is not None else prev_fail,
-        ok_week if ok_week is not None else prev_ok,
-        local_datetime_str(),
-    ))
+async def canal_sistema(guild: discord.Guild, clave: str, nombre: str, categoria_hint: str) -> discord.TextChannel | None:
+    """Devuelve (o crea una vez) un canal del sistema dentro de la categoría indicada,
+    con los permisos de esa categoría pero solo lectura para miembros."""
+    cid = int(get_progress_value(f"canal_{clave}", "0") or 0)
+    ch = guild.get_channel(cid) if cid else None
+    if isinstance(ch, discord.TextChannel):
+        return ch
+    cat = next((c for c in guild.categories if categoria_hint in c.name.lower()), None)
+    overwrites = dict(cat.overwrites) if cat else {}
+    for rid in (ROLE_ECR_ID, ROLE_INVITADO_ID):
+        role = guild.get_role(rid)
+        if role:
+            ow = overwrites.get(role, discord.PermissionOverwrite())
+            ow.send_messages = False
+            overwrites[role] = ow
+    ow = overwrites.get(guild.default_role, discord.PermissionOverwrite())
+    ow.send_messages = False
+    overwrites[guild.default_role] = ow
+    overwrites[guild.me] = discord.PermissionOverwrite(view_channel=True, send_messages=True, embed_links=True)
+    try:
+        ch = await guild.create_text_channel(nombre, category=cat, overwrites=overwrites, reason="Sistema de puntos ECR")
+    except discord.HTTPException as ex:
+        print(f"❌ No pude crear el canal {nombre}: {ex}")
+        return None
+    set_progress_value(f"canal_{clave}", str(ch.id))
     db.commit()
+    return ch
 
 
-def is_member_restricted(user_id: int) -> bool:
-    cursor.execute("SELECT status FROM member_status WHERE user_id = ?", (user_id,))
-    row = cursor.fetchone()
-    return bool(row and row["status"] == "restricted")
+async def actualizar_rango(member: discord.Member, anunciar: bool = True) -> tuple | None:
+    """Deja al miembro con el rol de rango que le corresponde. Devuelve el rango si subió."""
+    if not any(r.id == ROLE_ECR_ID for r in member.roles):
+        return None
+    pa = total_pa(member.id)
+    objetivo = rango_para(pa)
+    rol_obj = member.guild.get_role(rol_rango_id(objetivo[0]))
+    if not rol_obj:
+        return None  # faltan los roles: !crearroles
+    ids_rangos = {rol_rango_id(r[0]): r for r in RANGOS}
+    previos = [r for r in member.roles if r.id in ids_rangos and r.id != rol_obj.id]
+    previo_max = max((ids_rangos[r.id][3] for r in previos), default=-1)
+    try:
+        if previos:
+            await member.remove_roles(*previos, reason="Rango por PA")
+        if rol_obj not in member.roles:
+            await member.add_roles(rol_obj, reason="Rango por PA")
+        else:
+            return None
+    except discord.HTTPException as ex:
+        print(f"⚠️ No pude actualizar el rango de {member}: {ex}")
+        return None
+    subio = objetivo[3] > previo_max and objetivo[3] > 0
+    if subio and anunciar:
+        emoji, nombre = objetivo[1], objetivo[2]
+        try:
+            await member.send(
+                f"{emoji} **¡Subiste a {nombre}!** Llevas **{pa:,} PA** en ENDCORE TEAM. "
+                "Gracias por empujar la isla, sigue así. ⚡"
+            )
+        except discord.HTTPException:
+            pass
+        ch = await canal_sistema(member.guild, "top_puntos", "⭐・top-puntos", "contribuciones")
+        if ch:
+            e = discord.Embed(
+                description=f"{emoji} {member.mention} subió a **{nombre}** con **{pa:,} PA**",
+                color=objetivo[4],
+            )
+            await ch.send(embed=e)
+    return objetivo if subio else None
 
 
-def set_member_restricted(user_id: int, username: str, reason: str):
-    cursor.execute("""
-        INSERT INTO member_status (user_id, username, status, restricted_at, reason)
-        VALUES (?, ?, 'restricted', ?, ?)
-        ON CONFLICT(user_id) DO UPDATE SET
-            username = excluded.username,
-            status = 'restricted',
-            restricted_at = excluded.restricted_at,
-            reason = excluded.reason
-    """, (user_id, username, local_datetime_str(), reason))
-    db.commit()
+async def otorgar_pa_end(guild: discord.Guild | None, user_id: int, username: str):
+    """Se llama después de registrar shulkers o aprobar End aportada."""
+    try:
+        if sincronizar_pa_end(user_id, username) and guild:
+            member = guild.get_member(user_id)
+            if member:
+                await actualizar_rango(member)
+    except Exception as e:
+        print(f"⚠️ No pude otorgar PA de End a {username}: {e}")
 
 
-def clear_member_restricted(user_id: int):
-    cursor.execute("""
-        INSERT INTO member_status (user_id, status, restricted_at, reason)
-        VALUES (?, 'active', NULL, NULL)
-        ON CONFLICT(user_id) DO UPDATE SET
-            status = 'active',
-            restricted_at = NULL,
-            reason = NULL
-    """, (user_id,))
-    db.commit()
+def texto_como_gana(modo: str) -> str:
+    if modo == "auto":
+        return f"1 PA cada {pa_valor('shulkers_por_pa')} shulkers · automático"
+    if modo == "pase":
+        return f"según tu puesto en el top del pase · hasta {pa_valor('pase_top1')} PA"
+    return f"reporte con captura · {pa_valor('pequeno')} / {pa_valor('mediano')} / {pa_valor('grande')} PA"
 
 
-def progreso_semana_funcion(user_id: int, funcion: str, week_id: str | None = None) -> tuple[int, int]:
-    """Returns (actual_shulkers, minimo_shulkers) for that function/week."""
-    wid = week_id or current_week_id()
-    ini, fin = week_date_bounds(wid)
-    if funcion == "minero":
-        return sum_end_aportada_periodo(user_id, ini, fin), MIN_SHULKERS_MINERO_SEMANA
-    if funcion == "obrero":
-        return sum_end_colocada_periodo(user_id, ini, fin), MIN_SHULKERS_OBRERO_SEMANA
-    return 0, 0
-
-
-def construir_embed_panel_funciones() -> discord.Embed:
-    lineas_count = []
-    for key, (_, emoji, label, desc) in FUNCIONES_TEAM.items():
-        n = count_function(key)
-        lineas_count.append(f"{emoji} **{label}:** `{n}` miembros — _{desc}_")
-
-    embed = discord.Embed(
-        title="📋 FUNCIONES DEL TEAM — ENDCORE",
+def construir_embed_panel_labores() -> discord.Embed:
+    lineas = []
+    for key, (emoji, nombre, desc, modo) in LABORES.items():
+        n = contar_labor(key)
+        lineas.append(f"{emoji} **{nombre}** · {n} {'miembro' if n == 1 else 'miembros'}\n　{desc} · *{texto_como_gana(modo)}*")
+    e = discord.Embed(
+        title="🎯 Elige tu labor",
         description=(
-            "### Elige tu(s) función(es) en el team\n"
-            "Puedes tener **más de una**. Pulsa de nuevo para quitarla.\n\n"
-            "⛏️ **Minero** — Farmea y **aporta End**\n"
-            f"　Mínimo semanal: **1 PV** (`{MIN_SHULKERS_MINERO_SEMANA}` shulkers aportadas)\n"
-            "🧱 **Obrero** — **Coloca End** en las islas\n"
-            f"　Mínimo semanal: **1 PV** (`{MIN_SHULKERS_OBRERO_SEMANA}` shulkers colocadas)\n"
-            "🏗️ **Constructor** — **Construye** en las islas\n"
-            "　Supervisión del **staff** (sin mínimo automático)\n\n"
-            f"⚠️ Si no cumples el mínimo, se te **quita el rol** y recibes aviso por MD.\n"
-            f"A la **{MAX_STRIKES_FUNCION}ª** semana sin cumplir → usuario **restringido**.\n\n"
-            f"🔒 **Minero/Obrero:** al elegir el rol queda **bloqueado {FUNCION_LOCK_DAYS} días** "
-            f"(no puedes quitártelo). Así nadie evade el mínimo.\n"
-            f"🏗️ Constructor se puede quitar libremente (lo supervisa staff).\n\n"
-            "━━━━━━━━━━━━━━━━━━━━━━\n"
-            + "\n".join(lineas_count)
+            f"Tu labor es tu forma de aportar a la isla. Elige **hasta {MAX_LABORES}** en el menú de abajo "
+            "y cámbialas cuando quieras.\n\n" + "\n\n".join(lineas)
         ),
-        color=discord.Color.from_rgb(88, 101, 242),
-        timestamp=utc_now()
+        color=0x9B59B6,
     )
-    embed.set_footer(text=f"Multi-rol · !miminimo · {footer_hora_local()}")
-    return embed
+    e.add_field(
+        name="⭐ Rangos por PA",
+        value=" · ".join(f"{r[1]} {r[2]} `{r[3]:,}`" for r in RANGOS),
+        inline=False,
+    )
+    e.set_footer(text="ENDCORE TEAM · tus PA nunca bajan")
+    return e
 
 
-class FuncionesPanelView(discord.ui.View):
+async def aplicar_labores(interaction: discord.Interaction, keys: list[str]):
+    member = interaction.user
+    if not isinstance(member, discord.Member) or not (
+        any(r.id == ROLE_ECR_ID for r in member.roles) or is_staff_member(member)
+    ):
+        await interaction.response.send_message("🔒 Las labores son para miembros **ECR**.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    nuevas = [k for k in keys if k in LABORES][:MAX_LABORES]
+    faltan = []
+    for key in LABORES:
+        role = member.guild.get_role(rol_labor_id(key))
+        if not role:
+            if key in nuevas:
+                faltan.append(LABORES[key][1])
+            continue
+        try:
+            if key in nuevas and role not in member.roles:
+                await member.add_roles(role, reason="Eligió su labor")
+            elif key not in nuevas and role in member.roles:
+                await member.remove_roles(role, reason="Cambió de labor")
+        except discord.HTTPException as ex:
+            print(f"⚠️ No pude cambiar el rol de labor {key} a {member}: {ex}")
+    previas = {k: None for k in get_labores(member.id)}
+    cursor.execute("SELECT labor, desde FROM labores_miembro WHERE user_id = ?", (member.id,))
+    desde_previo = {r["labor"]: r["desde"] for r in cursor.fetchall()}
+    cursor.execute("DELETE FROM labores_miembro WHERE user_id = ?", (member.id,))
+    for k in nuevas:
+        cursor.execute(
+            "INSERT INTO labores_miembro (user_id, labor, desde) VALUES (?, ?, ?)",
+            (member.id, k, desde_previo.get(k) or local_now().isoformat()),
+        )
+    db.commit()
+    await actualizar_rango(member, anunciar=False)
+    if nuevas:
+        detalle = "\n".join(f"{LABORES[k][0]} **{LABORES[k][1]}** — {texto_como_gana(LABORES[k][3])}" for k in nuevas)
+        texto = f"✅ **Tus labores:**\n{detalle}"
+    else:
+        texto = "✅ Dejaste tus labores. Puedes elegir otras cuando quieras."
+    if faltan:
+        texto += f"\n\n⚠️ Falta crear el rol de: {', '.join(faltan)}. Avísale al staff (`!crearroles`)."
+    await interaction.followup.send(texto, ephemeral=True)
+    if set(previas) != set(nuevas):
+        await actualizar_panel_labores()
+
+
+class LaboresPanelView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
 
-    async def _toggle(
-        self,
-        interaction: discord.Interaction,
-        funcion_key: str,
-    ):
-        if not isinstance(interaction.user, discord.Member):
-            await interaction.response.send_message(
-                "❌ Solo se puede usar dentro del servidor.",
-                ephemeral=True
-            )
-            return
-
-        if funcion_key not in FUNCIONES_TEAM:
-            await interaction.response.send_message("❌ Función inválida.", ephemeral=True)
-            return
-
-        role_id, emoji, label, desc = FUNCIONES_TEAM[funcion_key]
-        role = interaction.guild.get_role(role_id) if interaction.guild else None
-        if role is None:
-            await interaction.response.send_message(
-                f"❌ No se encontró el rol de **{label}** en el servidor.\n"
-                f"Revisa que el bot pueda verlo y que el ID sea correcto.",
-                ephemeral=True
-            )
-            return
-
-        member = interaction.user
-        tiene = role in member.roles
-        await interaction.response.defer(ephemeral=True)
-
-        if is_member_restricted(member.id) and not tiene:
-            await interaction.followup.send(
-                "🚫 Estás **restringido** por incumplir mínimos varias semanas.\n"
-                "No puedes tomar funciones hasta que staff revise tu caso "
-                "(`!quitarrestriccion` solo staff).",
-                ephemeral=True
-            )
-            return
-
-        try:
-            if tiene:
-                # Candado anti-evasión: Minero/Obrero no se pueden quitar durante N días
-                if funcion_key in ("minero", "obrero"):
-                    restante = get_function_lock_remaining(member.id, funcion_key)
-                    if restante > 0:
-                        await interaction.followup.send(
-                            f"🔒 No puedes quitar **{emoji} {label}** todavía.\n"
-                            f"Al elegirlo queda bloqueado **{FUNCION_LOCK_DAYS} días** "
-                            f"para que no se evada el mínimo semanal.\n"
-                            f"Tiempo restante: **{format_duration(restante)}**.\n"
-                            f"_Si hay un error grave, pide a staff `!forzarquitarfuncion`._",
-                            ephemeral=True
-                        )
-                        return
-
-                await member.remove_roles(role, reason="Función del team desactivada")
-                set_user_function(member.id, member.display_name, funcion_key, False)
-                msg = f"➖ Quitaste **{emoji} {label}**.\n_{desc}_"
-            else:
-                # Si falló esta semana, solo puede retomar el rol cumpliendo el mínimo
-                if funcion_key in ("minero", "obrero"):
-                    row = get_strike_row(member.id, funcion_key)
-                    last_fail = row["last_fail_week"] if row else None
-                    if last_fail == current_week_id():
-                        actual, minimo = progreso_semana_funcion(member.id, funcion_key)
-                        if actual < minimo:
-                            pv_a, sh_a = shulkers_a_pv_y_shulkers(actual)
-                            pv_m, sh_m = shulkers_a_pv_y_shulkers(minimo)
-                            tipo = "aportada" if funcion_key == "minero" else "colocada"
-                            await interaction.followup.send(
-                                f"⚠️ Esta semana te quitaron **{label}** por no cumplir el mínimo.\n"
-                                f"Para volver a tomarlo debes alcanzar **1 PV** de End **{tipo}** esta semana.\n"
-                                f"Progreso: `{actual}` shulkers (`{pv_a}` PVs + `{sh_a}`) / "
-                                f"mínimo `{minimo}` (`{pv_m}` PVs).",
-                                ephemeral=True
-                            )
-                            return
-
-                lock_days = FUNCION_LOCK_DAYS if funcion_key in ("minero", "obrero") else None
-                await member.add_roles(role, reason="Función del team activada")
-                set_user_function(
-                    member.id,
-                    member.display_name,
-                    funcion_key,
-                    True,
-                    lock_days=lock_days,
-                )
-                msg = f"➕ Ahora eres **{emoji} {label}**.\n_{desc}_"
-                if funcion_key == "minero":
-                    msg += (
-                        f"\n📊 Mínimo semanal: **1 PV** aportada "
-                        f"(`{MIN_SHULKERS_MINERO_SEMANA}` shulkers)."
-                        f"\n🔒 Rol bloqueado **{FUNCION_LOCK_DAYS} días** (no puedes quitártelo)."
-                    )
-                elif funcion_key == "obrero":
-                    msg += (
-                        f"\n📊 Mínimo semanal: **1 PV** colocada "
-                        f"(`{MIN_SHULKERS_OBRERO_SEMANA}` shulkers)."
-                        f"\n🔒 Rol bloqueado **{FUNCION_LOCK_DAYS} días** (no puedes quitártelo)."
-                    )
-                elif funcion_key == "constructor":
-                    msg += "\n👀 Esta función la supervisa el **staff** (puedes quitarla cuando quieras)."
-
-                # MD con reglas completas al asignar
-                try:
-                    await member.send(texto_dm_funcion_asignada(funcion_key))
-                    msg += "\n📩 Te envié la explicación completa por **privado**."
-                except Exception:
-                    msg += (
-                        "\n⚠️ No pude enviarte MD (¿tienes mensajes directos cerrados?). "
-                        "Abre DMs del server para recibir las reglas del rol."
-                    )
-        except discord.Forbidden:
-            await interaction.followup.send(
-                "❌ No pude cambiar tu rol. El bot necesita permiso **Gestionar roles** "
-                "y su rol debe estar **por encima** de Minero/Obrero/Constructor.",
-                ephemeral=True
-            )
-            return
-        except Exception as e:
-            await interaction.followup.send(
-                f"❌ Error al actualizar rol: `{e}`",
-                ephemeral=True
-            )
-            return
-
-        activas = get_user_functions(member.id)
-        if activas:
-            nombres = []
-            for k in activas:
-                e, lab = FUNCIONES_TEAM[k][1], FUNCIONES_TEAM[k][2]
-                nombres.append(f"{e} {lab}")
-            msg += f"\n\n📋 Tus funciones: **{', '.join(nombres)}**"
-        else:
-            msg += "\n\n📋 Ahora no tienes ninguna función asignada."
-
-        await interaction.followup.send(msg, ephemeral=True)
-        await actualizar_panel_funciones()
-
-    @discord.ui.button(
-        label="Minero",
-        style=discord.ButtonStyle.primary,
-        emoji="⛏️",
-        custom_id="func_team_minero_v1"
+    @discord.ui.select(
+        custom_id="labores_select_v1",
+        placeholder=f"🎯 Elige hasta {MAX_LABORES} labores",
+        min_values=1,
+        max_values=MAX_LABORES,
+        options=[
+            discord.SelectOption(label=nombre, value=key, emoji=emoji, description=desc[:100])
+            for key, (emoji, nombre, desc, _) in LABORES.items()
+        ],
     )
-    async def btn_minero(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self._toggle(interaction, "minero")
+    async def elegir(self, interaction: discord.Interaction, select: discord.ui.Select):
+        await aplicar_labores(interaction, select.values)
 
-    @discord.ui.button(
-        label="Obrero",
-        style=discord.ButtonStyle.primary,
-        emoji="🧱",
-        custom_id="func_team_obrero_v1"
+    @discord.ui.button(label="Mis labores y PA", style=discord.ButtonStyle.secondary, emoji="👤", custom_id="labores_mias_v1")
+    async def mias(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_message(embed=construir_embed_perfil(interaction.user), ephemeral=True)
+
+    @discord.ui.button(label="Dejar mis labores", style=discord.ButtonStyle.danger, custom_id="labores_quitar_v1")
+    async def quitar(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await aplicar_labores(interaction, [])
+
+
+def construir_embed_perfil(user: discord.abc.User) -> discord.Embed:
+    pa = total_pa(user.id)
+    rango = rango_para(pa)
+    sig = siguiente_rango(pa)
+    labores = get_labores(user.id)
+    inicio_mes = today_local().replace(day=1).isoformat()
+    cursor.execute(
+        "SELECT COALESCE(SUM(cantidad), 0) AS t FROM puntos WHERE user_id = ? AND created_at >= ?",
+        (user.id, inicio_mes),
     )
-    async def btn_obrero(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self._toggle(interaction, "obrero")
-
-    @discord.ui.button(
-        label="Constructor",
-        style=discord.ButtonStyle.primary,
-        emoji="🏗️",
-        custom_id="func_team_constructor_v1"
+    pa_mes = int(cursor.fetchone()["t"])
+    e = discord.Embed(title=f"{rango[1]} {user.display_name}", color=rango[4])
+    e.set_thumbnail(url=user.display_avatar.url)
+    e.add_field(name="Rango", value=f"**{rango[2]}**", inline=True)
+    e.add_field(name="PA totales", value=f"`{pa:,}`", inline=True)
+    e.add_field(name="PA este mes", value=f"`{pa_mes:,}`", inline=True)
+    if sig:
+        falta = sig[3] - pa
+        avance = pa - rango[3]
+        tramo = sig[3] - rango[3]
+        e.add_field(
+            name=f"Próximo: {sig[1]} {sig[2]}",
+            value=f"{barra_progreso(avance, tramo, largo=12)} faltan `{falta:,}` PA",
+            inline=False,
+        )
+    else:
+        e.add_field(name="👑 Rango máximo", value="Llegaste a lo más alto del team.", inline=False)
+    e.add_field(
+        name="Labores",
+        value="\n".join(f"{LABORES[k][0]} {LABORES[k][1]}" for k in labores) or "*Aún no eliges · ve a 🎯 elige tu labor*",
+        inline=False,
     )
-    async def btn_constructor(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self._toggle(interaction, "constructor")
+    cursor.execute(
+        "SELECT cantidad, fuente, motivo, created_at FROM puntos WHERE user_id = ? ORDER BY id DESC LIMIT 3",
+        (user.id,),
+    )
+    ultimos = cursor.fetchall()
+    if ultimos:
+        e.add_field(
+            name="Últimos movimientos",
+            value="\n".join(
+                f"`{'+' if r['cantidad'] > 0 else ''}{r['cantidad']}` {r['motivo'] or r['fuente']}" for r in ultimos
+            )[:1024],
+            inline=False,
+        )
+    e.set_footer(text="ENDCORE TEAM · tus PA nunca bajan")
+    return e
 
 
-async def actualizar_panel_funciones():
+async def actualizar_panel_labores():
     try:
-        if not FUNCIONES_CHANNEL_ID:
-            return
         channel = bot.get_channel(FUNCIONES_CHANNEL_ID)
         if not channel:
-            print("⚠️ No se encontró FUNCIONES_CHANNEL_ID")
+            print("⚠️ No se encontró el canal de labores")
             return
-        embed = construir_embed_panel_funciones()
         msg = await obtener_mensaje_fijo(channel, "panel_funciones_team")
-        await msg.edit(content=None, embed=embed, view=FuncionesPanelView())
-        print("✅ Panel de funciones actualizado")
+        await msg.edit(content=None, embed=construir_embed_panel_labores(), view=LaboresPanelView())
+        print("✅ Panel de labores actualizado")
     except Exception as e:
-        print(f"❌ Error en actualizar_panel_funciones: {e}")
+        print(f"❌ Error en actualizar_panel_labores: {e}")
 
 
-async def _dm_usuario(user_id: int, content: str):
-    try:
-        user = await bot.fetch_user(user_id)
-        await user.send(content)
-    except Exception:
-        pass
+def _es_staff_ctx(ctx) -> bool:
+    return isinstance(ctx.author, discord.Member) and is_staff_member(ctx.author)
 
 
-async def evaluar_minimos_semana_anterior():
-    """
-    Corre 1 vez por semana (lunes en adelante): revisa la semana ISO anterior.
-    Minero → End aportada | Obrero → End colocada.
-    """
-    try:
-        semana = previous_week_id()
-        flag_key = f"minimos_evaluados_{semana}"
-        if get_progress_value(flag_key, ""):
-            return
+@bot.command(name="crearroles")
+@commands.has_permissions(administrator=True)
+async def crearroles(ctx):
+    """Crea (o renombra) los roles de labores y rangos. No duplica nada."""
+    guild = ctx.guild
+    hechos = []
+    for key, (emoji, nombre, _, _) in LABORES.items():
+        deseado = f"{emoji} {nombre}"
+        role = guild.get_role(rol_labor_id(key))
+        try:
+            if role:
+                if role.name != deseado:
+                    await role.edit(name=deseado, reason="Sistema de labores ECR")
+                    hechos.append(f"✏️ {deseado} (renombrado)")
+            else:
+                role = await guild.create_role(name=deseado, mentionable=False, reason="Sistema de labores ECR")
+                hechos.append(f"➕ {deseado}")
+            set_progress_value(f"rol_labor_{key}", str(role.id))
+        except discord.HTTPException as ex:
+            hechos.append(f"❌ {deseado}: {ex}")
+    ecr = guild.get_role(ROLE_ECR_ID)
+    for key, emoji, nombre, _, color in reversed(RANGOS):  # de mayor a menor: cada uno queda justo sobre ECR
+        deseado = f"{emoji} {nombre}"
+        role = guild.get_role(rol_rango_id(key))
+        try:
+            if not role:
+                role = await guild.create_role(name=deseado, color=discord.Color(color), reason="Rangos por PA ECR")
+                hechos.append(f"➕ {deseado}")
+            elif role.name != deseado or role.color.value != color:
+                await role.edit(name=deseado, color=discord.Color(color), reason="Rangos por PA ECR")
+                hechos.append(f"✏️ {deseado}")
+            set_progress_value(f"rol_rango_{key}", str(role.id))
+            if ecr and ecr.position + 1 < guild.me.top_role.position:
+                await role.edit(position=ecr.position + 1, reason="Rangos sobre ECR para que se vea su color")
+                ecr = guild.get_role(ROLE_ECR_ID)
+        except discord.HTTPException as ex:
+            hechos.append(f"❌ {deseado}: {ex}")
+    db.commit()
+    await ctx.reply("🎭 **Roles listos**\n" + ("\n".join(hechos) or "Todo ya estaba creado.")
+                    + "\n\nSigue con `!sincronizarrangos` para darle su rango a todos los ECR.", mention_author=False)
+    await actualizar_panel_labores()
 
-        # Solo evaluar cuando ya empezó la semana siguiente (lunes+)
-        if today_local().isoweekday() == 7:
-            # domingo: aún no cerramos la semana actual
-            return
 
-        ini, fin = week_date_bounds(semana)
-        # No evaluar semanas anteriores al lanzamiento oficial de mínimos
-        if date.fromisoformat(fin) < MINIMOS_ACTIVE_FROM:
-            set_progress_value(flag_key, f"skipped_before_{MINIMOS_ACTIVE_FROM}")
-            print(f"⏭️ Semana {semana} omitida (antes de MINIMOS_ACTIVE_FROM={MINIMOS_ACTIVE_FROM})")
-            return
+@bot.command(name="sincronizarrangos")
+@commands.has_permissions(administrator=True)
+async def sincronizarrangos(ctx):
+    """Da a cada miembro ECR el rango que le corresponde por sus PA (sin anunciar)."""
+    if not ctx.guild.chunked:
+        await ctx.guild.chunk()
+    ecr = ctx.guild.get_role(ROLE_ECR_ID)
+    if not ecr:
+        await ctx.reply("❌ No encontré el rol ECR.", mention_author=False)
+        return
+    aviso = await ctx.reply(f"⏳ Revisando {len(ecr.members)} miembros…", mention_author=False)
+    for m in ecr.members:
+        await actualizar_rango(m, anunciar=False)
+        await asyncio.sleep(0.3)
+    await aviso.edit(content=f"✅ Rangos sincronizados para **{len(ecr.members)}** miembros ECR.")
 
-        print(f"🔎 Evaluando mínimos de la semana {semana} ({ini} → {fin})")
 
-        guild = None
-        for g in bot.guilds:
-            guild = g
-            break
+@bot.command(name="perfil")
+async def perfil(ctx, member: discord.Member | None = None):
+    """Tu rango, PA y labores (o los de otro miembro)."""
+    await ctx.reply(embed=construir_embed_perfil(member or ctx.author), mention_author=False)
 
-        # Usuarios a revisar: quienes tenían la función en DB
-        for funcion in ("minero", "obrero"):
-            rows = list_users_by_function(funcion)
-            role_id = FUNCIONES_TEAM[funcion][0]
-            emoji, label = FUNCIONES_TEAM[funcion][1], FUNCIONES_TEAM[funcion][2]
-            minimo = MIN_SHULKERS_MINERO_SEMANA if funcion == "minero" else MIN_SHULKERS_OBRERO_SEMANA
-            tipo = "aportada" if funcion == "minero" else "colocada"
 
-            for r in rows:
-                uid = int(r["user_id"])
-                uname = r["username"]
-                if is_member_restricted(uid):
-                    continue
+@bot.command(name="darpuntos")
+@commands.check(_es_staff_ctx)
+async def darpuntos(ctx, member: discord.Member, cantidad: int, *, motivo: str):
+    """Staff: !darpuntos @user 50 organizó el evento X"""
+    if cantidad <= 0:
+        await ctx.reply("La cantidad debe ser positiva. Para restar usa `!quitarpuntos`.", mention_author=False)
+        return
+    total = sumar_pa(member.id, member.display_name, cantidad, "manual", motivo=motivo, actor_id=ctx.author.id)
+    await log_staff_action("pa_otorgados", None, member.id, str(member), ctx.author.id, str(ctx.author), cantidad, motivo)
+    await ctx.reply(f"✅ +**{cantidad} PA** para {member.mention} · total `{total:,}` · {motivo}", mention_author=False)
+    await actualizar_rango(member)
 
-                actual = (
-                    sum_end_aportada_periodo(uid, ini, fin)
-                    if funcion == "minero"
-                    else sum_end_colocada_periodo(uid, ini, fin)
-                )
 
-                if actual >= minimo:
-                    set_strikes(uid, funcion, 0, ok_week=semana)
-                    continue
+@bot.command(name="quitarpuntos")
+@commands.check(_es_staff_ctx)
+async def quitarpuntos(ctx, member: discord.Member, cantidad: int, *, motivo: str):
+    """Staff: !quitarpuntos @user 30 reporte duplicado"""
+    cantidad = abs(cantidad)
+    total = sumar_pa(member.id, member.display_name, -cantidad, "manual", motivo=motivo, actor_id=ctx.author.id)
+    await log_staff_action("pa_quitados", None, member.id, str(member), ctx.author.id, str(ctx.author), -cantidad, motivo)
+    await ctx.reply(f"➖ **{cantidad} PA** a {member.mention} · total `{total:,}` · {motivo}", mention_author=False)
+    await actualizar_rango(member, anunciar=False)
 
-                # Incumplimiento
-                strikes = get_strikes(uid, funcion) + 1
-                set_strikes(uid, funcion, strikes, fail_week=semana)
 
-                # Quitar rol + DB
-                set_user_function(uid, uname, funcion, False)
-                if guild:
-                    member = guild.get_member(uid)
-                    role = guild.get_role(role_id)
-                    if member and role and role in member.roles:
-                        try:
-                            await member.remove_roles(
-                                role,
-                                reason=f"No cumplió mínimo semanal {funcion} ({semana})"
-                            )
-                        except Exception:
-                            pass
+@bot.command(name="valorespa")
+async def valorespa(ctx):
+    """Muestra cuántos PA vale cada cosa."""
+    lineas = [f"`{k}` = **{pa_valor(k)}**" for k in PA_DEFAULTS]
+    await ctx.reply("⚖️ **Valores de PA**\n" + " · ".join(lineas) + "\n\nStaff: `!setpa <clave> <valor>`", mention_author=False)
 
-                pv_a, sh_a = shulkers_a_pv_y_shulkers(actual)
-                if strikes >= MAX_STRIKES_FUNCION:
-                    set_member_restricted(
-                        uid, uname,
-                        f"{strikes} semanas sin mínimo de {label} (última: {semana})"
-                    )
-                    # Quitar todas las funciones
-                    for fk in list(FUNCIONES_TEAM.keys()):
-                        set_user_function(uid, uname, fk, False)
-                        rid = FUNCIONES_TEAM[fk][0]
-                        if guild:
-                            mem = guild.get_member(uid)
-                            rol = guild.get_role(rid)
-                            if mem and rol and rol in mem.roles:
-                                try:
-                                    await mem.remove_roles(rol, reason="Usuario restringido")
-                                except Exception:
-                                    pass
-                    if ROLE_RESTRINGIDO_ID and guild:
-                        mem = guild.get_member(uid)
-                        rol_r = guild.get_role(ROLE_RESTRINGIDO_ID)
-                        if mem and rol_r:
-                            try:
-                                await mem.add_roles(rol_r, reason="Restringido por mínimos")
-                            except Exception:
-                                pass
 
-                    await _dm_usuario(
-                        uid,
-                        f"🚫 **Aviso grave — Endcore Team**\n\n"
-                        f"No cumpliste el mínimo de **{emoji} {label}** "
-                        f"({tipo}: `{actual}` shulkers / `{pv_a}` PVs) en la semana `{semana}`.\n"
-                        f"Es la **{strikes}ª** semana sin cumplir.\n\n"
-                        f"Has pasado a estado **RESTRINGIDO**.\n"
-                        f"Se te quitaron las funciones del team.\n"
-                        f"Staff revisará si continúas en el clan.\n"
-                        f"Si crees que es un error, habla con un admin."
-                    )
-                else:
-                    await _dm_usuario(
-                        uid,
-                        f"⚠️ **Advertencia — Endcore Team**\n\n"
-                        f"No cumpliste el mínimo semanal de **{emoji} {label}**.\n"
-                        f"Semana: `{semana}` ({ini} → {fin})\n"
-                        f"Registrado: `{actual}` shulkers (`{pv_a}` PVs + `{sh_a}`) de End **{tipo}**\n"
-                        f"Mínimo: **1 PV** (`{minimo}` shulkers)\n\n"
-                        f"Se te **quitó el rol** de {label}.\n"
-                        f"Puedes volver a tomarlo cuando cumplas el mínimo de **esta** semana.\n\n"
-                        f"Strike: **{strikes}/{MAX_STRIKES_FUNCION}**\n"
-                        f"A la **{MAX_STRIKES_FUNCION}ª** semana sin cumplir quedarás **restringido** "
-                        f"y podrías ser expulsado del clan."
-                    )
-
-                print(f"⚠️ Mínimo fallido: {uname} ({uid}) {funcion} strikes={strikes} actual={actual}")
-
-        set_progress_value(flag_key, local_datetime_str())
-        await actualizar_panel_funciones()
-        print(f"✅ Evaluación de mínimos {semana} terminada")
-    except Exception as e:
-        print(f"❌ Error en evaluar_minimos_semana_anterior: {e}")
+@bot.command(name="setpa")
+@commands.has_permissions(administrator=True)
+async def setpa(ctx, clave: str, valor: int):
+    """Admin: cambia un valor de PA sin tocar código. Ej: !setpa grande 80"""
+    if clave not in PA_DEFAULTS or valor < 0:
+        await ctx.reply(f"Clave no válida. Usa una de: {', '.join(PA_DEFAULTS)}", mention_author=False)
+        return
+    set_progress_value(f"pa_{clave}", str(valor))
+    db.commit()
+    await ctx.reply(f"✅ `{clave}` ahora vale **{valor}**.", mention_author=False)
+    await actualizar_panel_labores()
 
 
 async def obtener_mensaje_fijo(channel: discord.TextChannel, tipo: str):
@@ -3438,7 +3283,7 @@ async def ranking_automatico():
     await actualizar_panel_stock()
     await actualizar_panel_cumpleanos()
     await anunciar_cumpleanos_del_dia()
-    await actualizar_panel_funciones()
+    await actualizar_panel_labores()
     try:
         key = f"backup_done_{local_date_str()}"
         if not get_progress_value(key, ""):
@@ -3660,6 +3505,8 @@ class ShulkerModal(discord.ui.Modal, title="Registro de Shulker"):
             db.commit()
 
             set_cooldown("shulker_normal", user_id, COOLDOWN_SECONDS)
+            if tabla != "shulker_evento":
+                asyncio.create_task(otorgar_pa_end(interaction.guild, user_id, username))
 
             cursor.execute(
                 f"SELECT total FROM {tabla} WHERE user_id = ? AND fecha = ?",
@@ -4172,6 +4019,7 @@ class EndReviewView(discord.ui.View):
             ))
 
             db.commit()
+            asyncio.create_task(otorgar_pa_end(interaction.guild, int(request_row["user_id"]), request_row["username"]))
 
             log_contabilidad(
                 "end_aportada_aprobada",
@@ -5569,19 +5417,19 @@ def construir_embeds_reglas_team() -> list[discord.Embed]:
     )
     embeds.append(e5)
 
-    # —— 6. Funciones y mínimos ——
+    # —— 6. Labores y puntos ——
     e6 = discord.Embed(
-        title="6️⃣ Funciones del team y mínimos semanales",
+        title="6️⃣ Labores, puntos y rangos",
         color=discord.Color.gold(),
     )
     e6.description = (
         "Normas **propias del team** (complementan, no tocan, las de MineLatino):\n\n"
-        f"• **Minero** ⛏️ — mínimo **1 PV** (`{MIN_SHULKERS_MINERO_SEMANA}` shulkers) de End **aportada** por semana.\n"
-        f"• **Obrero** 🧱 — mínimo **1 PV** (`{MIN_SHULKERS_OBRERO_SEMANA}` shulkers) de End **colocada** por semana.\n"
-        "• **Constructor** 🏗️ — supervisado por staff (sin mínimo automático).\n\n"
-        f"• Al elegir Minero/Obrero hay candado de **{FUNCION_LOCK_DAYS} días** (no podés quitarte el rol para evadir).\n"
-        f"• Si no cumplís: se quita el rol + strike. A la **{MAX_STRIKES_FUNCION}ª** falta → restringido / posible expulsión.\n"
-        "• Comandos: `!miminimo` (tu progreso) · staff: `!cumplimientos`"
+        f"• Cada miembro elige **hasta {MAX_LABORES} labores** en el panel de labores y puede cambiarlas cuando quiera.\n"
+        "• Cada aporte suma **PA (puntos de aporte)**: la End se cuenta sola; el resto se reporta con captura y lo aprueba el staff.\n"
+        "• Los PA **nunca bajan** y te suben de rango: "
+        + " · ".join(f"{r[1]} {r[2]}" for r in RANGOS) + ".\n"
+        "• **No hay mínimos ni strikes.** Pero reportar algo falso es muy grave: se quitan los PA y puede haber sanción.\n"
+        "• Comandos: `!perfil` · `!valorespa`"
     )
     embeds.append(e6)
 
@@ -5624,7 +5472,7 @@ def construir_embeds_reglas_team() -> list[discord.Embed]:
         "1. Advertencia / warn\n"
         "2. Mute temporal en Discord del team\n"
         "3. Quita de roles / funciones\n"
-        "4. Usuario **restringido** (mínimos / strikes)\n"
+        "4. Pérdida de PA o de rango (evidencia o reportes falsos)\n"
         "5. Expulsión del clan\n\n"
         "• Reincidencia o casos graves (robo, acoso, hacks, evidencia falsa) → expulsión directa.\n"
         "• Una sanción de **MineLatino** puede motivar la misma medida en el team.\n"
@@ -5703,504 +5551,6 @@ async def publicarreglas(ctx):
         f"✅ Reglas del team publicadas: **{n}** mensajes en {destino.mention}.",
         mention_author=False,
     )
-
-
-@bot.command(name="publicarfunciones")
-@commands.has_permissions(administrator=True)
-async def publicarfunciones(ctx):
-    """Publica/actualiza el panel de funciones (Minero/Obrero/Constructor)."""
-    await actualizar_panel_funciones()
-    await ctx.reply("✅ Panel de funciones actualizado.", mention_author=False)
-
-
-@bot.command(name="funciones")
-@commands.has_permissions(administrator=True)
-async def funciones_cmd(ctx):
-    """Lista miembros por función del team."""
-    embed = discord.Embed(
-        title="📋 Miembros por función",
-        color=discord.Color.blurple(),
-        timestamp=utc_now()
-    )
-    for key, (_, emoji, label, desc) in FUNCIONES_TEAM.items():
-        rows = list_users_by_function(key)
-        if not rows:
-            valor = "_Nadie aún_"
-        else:
-            valor = "\n".join(
-                f"• <@{r['user_id']}>" for r in rows[:40]
-            )
-            if len(rows) > 40:
-                valor += f"\n_… y {len(rows) - 40} más_"
-        embed.add_field(
-            name=f"{emoji} {label} ({len(rows)})",
-            value=valor[:1024],
-            inline=False
-        )
-    embed.set_footer(text=footer_hora_local())
-    await ctx.reply(embed=embed, mention_author=False)
-
-
-@bot.command(name="misfunciones")
-async def misfunciones(ctx):
-    """Muestra tus funciones activas en el team."""
-    activas = get_user_functions(ctx.author.id)
-    if not activas:
-        await ctx.reply(
-            "No tienes funciones asignadas. Ve al canal de funciones y elige con los botones.",
-            mention_author=False
-        )
-        return
-    nombres = []
-    for k in activas:
-        e, lab, d = FUNCIONES_TEAM[k][1], FUNCIONES_TEAM[k][2], FUNCIONES_TEAM[k][3]
-        nombres.append(f"{e} **{lab}** — _{d}_")
-    await ctx.reply(
-        "**Tus funciones:**\n" + "\n".join(nombres),
-        mention_author=False
-    )
-
-
-@bot.command(name="miminimo")
-async def miminimo(ctx):
-    """Progreso de mínimos de esta semana (End aportada / colocada)."""
-    uid = ctx.author.id
-    wid = current_week_id()
-    ini, fin = week_date_bounds(wid)
-
-    embed = discord.Embed(
-        title="📊 Tu mínimo semanal",
-        description=f"Semana **{wid}** (`{ini}` → `{fin}`)",
-        color=discord.Color.orange(),
-        timestamp=utc_now()
-    )
-
-    if is_member_restricted(uid):
-        embed.add_field(
-            name="🚫 Estado",
-            value="**RESTRINGIDO** — habla con staff",
-            inline=False
-        )
-
-    for funcion, titulo, tipo in (
-        ("minero", "⛏️ Minero (aportada)", "aportada"),
-        ("obrero", "🧱 Obrero (colocada)", "colocada"),
-    ):
-        actual, minimo = progreso_semana_funcion(uid, funcion, wid)
-        pv_a, sh_a = shulkers_a_pv_y_shulkers(actual)
-        ok = actual >= minimo
-        strikes = get_strikes(uid, funcion)
-        embed.add_field(
-            name=titulo,
-            value=(
-                f"{'✅' if ok else '⏳'} `{actual}` / `{minimo}` shulkers "
-                f"(`{pv_a}` PVs + `{sh_a}`)\n"
-                f"Strikes: **{strikes}/{MAX_STRIKES_FUNCION}**"
-            ),
-            inline=False
-        )
-
-    activas = get_user_functions(uid)
-    embed.add_field(
-        name="📋 Funciones activas",
-        value=", ".join(
-            f"{FUNCIONES_TEAM[k][1]} {FUNCIONES_TEAM[k][2]}" for k in activas
-        ) if activas else "_Ninguna_",
-        inline=False
-    )
-    await ctx.reply(embed=embed, mention_author=False)
-
-
-@bot.command(name="cumplimientos")
-@commands.has_permissions(administrator=True)
-async def cumplimientos_cmd(ctx, semana: str | None = None):
-    """
-    Resumen staff: quién cumplió / no el mínimo semanal, progreso y strikes.
-    Uso:
-      !cumplimientos           → semana actual
-      !cumplimientos pasada    → semana anterior
-      !cumplimientos 2026-W33  → semana ISO concreta
-    """
-    arg = (semana or "").strip().lower()
-    if not arg or arg in ("actual", "esta", "hoy"):
-        wid = current_week_id()
-    elif arg in ("pasada", "anterior", "prev"):
-        wid = previous_week_id()
-    elif arg.startswith("20") and "-W" in arg.upper():
-        wid = arg.upper() if arg[4:6] == "-W" else arg
-        # normalizar 2026-w33 → 2026-W33
-        try:
-            y, w = wid.replace("w", "W").split("-W")
-            wid = f"{int(y)}-W{int(w):02d}"
-        except Exception:
-            await ctx.reply("❌ Semana inválida. Usa `2026-W33` o `pasada`.", mention_author=False)
-            return
-    else:
-        await ctx.reply(
-            "❌ Uso: `!cumplimientos` | `!cumplimientos pasada` | `!cumplimientos 2026-W33`",
-            mention_author=False,
-        )
-        return
-
-    try:
-        ini, fin = week_date_bounds(wid)
-    except Exception:
-        await ctx.reply("❌ No pude interpretar esa semana.", mention_author=False)
-        return
-
-    def _bloque(funcion: str) -> tuple[str, int, int, int]:
-        """Texto del field + contadores ok / fail / total."""
-        rows = list_users_by_function(funcion)
-        if not rows:
-            return "_Nadie con este rol_", 0, 0, 0
-
-        lineas_ok = []
-        lineas_fail = []
-        for r in rows:
-            uid = int(r["user_id"])
-            uname = r["username"] or str(uid)
-            actual, minimo = progreso_semana_funcion(uid, funcion, wid)
-            pv_a, sh_a = shulkers_a_pv_y_shulkers(actual)
-            strikes = get_strikes(uid, funcion)
-            rest = " 🚫" if is_member_restricted(uid) else ""
-            pct = int(round((actual / minimo) * 100)) if minimo > 0 else 0
-            bar = barra_progreso(actual, minimo, largo=8)
-            linea = (
-                f"<@{uid}> **{cortar_nombre(uname, 14)}**{rest}\n"
-                f"　`{actual}`/`{minimo}` sh (`{pv_a}`PV+`{sh_a}`) {bar} **{pct}%**\n"
-                f"　Strikes: **{strikes}/{MAX_STRIKES_FUNCION}**"
-            )
-            if actual >= minimo:
-                lineas_ok.append(f"✅ {linea}")
-            else:
-                lineas_fail.append(f"❌ {linea}")
-
-        partes = []
-        if lineas_ok:
-            partes.append("**Cumplieron**\n" + "\n".join(lineas_ok))
-        if lineas_fail:
-            partes.append("**No cumplen aún**\n" + "\n".join(lineas_fail))
-        texto = "\n\n".join(partes) if partes else "_Sin datos_"
-        # Discord field limit 1024
-        if len(texto) > 1000:
-            texto = texto[:990] + "\n_…lista recortada_"
-        return texto, len(lineas_ok), len(lineas_fail), len(rows)
-
-    embed = discord.Embed(
-        title="📊 Cumplimientos semanales — Staff",
-        description=(
-            f"**Semana** `{wid}`\n"
-            f"**Periodo:** `{ini}` → `{fin}`\n"
-            f"Mínimo: **1 PV** = `27` shulkers\n"
-            f"⛏️ Minero → End **aportada** · 🧱 Obrero → End **colocada**"
-        ),
-        color=discord.Color.gold(),
-        timestamp=utc_now(),
-    )
-
-    for funcion, emoji, label in (
-        ("minero", "⛏️", "Minero"),
-        ("obrero", "🧱", "Obrero"),
-    ):
-        texto, n_ok, n_fail, n_tot = _bloque(funcion)
-        embed.add_field(
-            name=f"{emoji} {label}  ·  ✅{n_ok}  ❌{n_fail}  / {n_tot}",
-            value=texto,
-            inline=False,
-        )
-
-    # Constructores (sin mínimo numérico)
-    cons = list_users_by_function("constructor")
-    if cons:
-        c_lines = [
-            f"🏗️ <@{int(r['user_id'])}> {cortar_nombre(r['username'] or '', 16)}"
-            for r in cons[:25]
-        ]
-        if len(cons) > 25:
-            c_lines.append(f"_… y {len(cons) - 25} más_")
-        embed.add_field(
-            name=f"🏗️ Constructor ({len(cons)}) — sin mínimo automático",
-            value="\n".join(c_lines)[:1024],
-            inline=False,
-        )
-    else:
-        embed.add_field(
-            name="🏗️ Constructor",
-            value="_Nadie con este rol_",
-            inline=False,
-        )
-
-    # Resumen strikes / restringidos
-    cursor.execute("""
-        SELECT user_id, funcion, strikes, last_fail_week
-        FROM function_strikes
-        WHERE strikes > 0
-        ORDER BY strikes DESC, user_id
-    """)
-    strike_rows = cursor.fetchall()
-    if strike_rows:
-        s_lines = []
-        for r in strike_rows[:20]:
-            fk = r["funcion"]
-            lab = FUNCIONES_TEAM.get(fk, (0, "•", fk, ""))[1:3]
-            emoji_f, label_f = lab[0], lab[1]
-            s_lines.append(
-                f"{emoji_f} <@{int(r['user_id'])}> **{r['strikes']}/{MAX_STRIKES_FUNCION}** "
-                f"({label_f}) fail `{r['last_fail_week'] or '—'}`"
-            )
-        embed.add_field(
-            name=f"⚠️ Con strikes ({len(strike_rows)})",
-            value="\n".join(s_lines)[:1024],
-            inline=False,
-        )
-    else:
-        embed.add_field(name="⚠️ Con strikes", value="_Ninguno_", inline=False)
-
-    cursor.execute("""
-        SELECT user_id, username, restricted_at, reason
-        FROM member_status WHERE status = 'restricted'
-        ORDER BY restricted_at DESC
-    """)
-    rest_rows = cursor.fetchall()
-    if rest_rows:
-        r_lines = [
-            f"🚫 <@{int(r['user_id'])}> — `{r['restricted_at'] or '—'}` — {r['reason'] or '—'}"
-            for r in rest_rows[:15]
-        ]
-        embed.add_field(
-            name=f"🚫 Restringidos ({len(rest_rows)})",
-            value="\n".join(r_lines)[:1024],
-            inline=False,
-        )
-
-    embed.set_footer(text=f"!cumplimientos pasada · !miminimo · {footer_hora_local()}")
-    await ctx.reply(embed=embed, mention_author=False)
-
-
-@bot.command(name="evaluarminimos")
-@commands.has_permissions(administrator=True)
-async def evaluarminimos(ctx):
-    """Fuerza la evaluación de la semana anterior (admin)."""
-    semana = previous_week_id()
-    # permitir re-ejecutar borrando flag
-    cursor.execute("DELETE FROM island_progress WHERE key = ?", (f"minimos_evaluados_{semana}",))
-    db.commit()
-    await ctx.reply(f"⏳ Evaluando mínimos de `{semana}`…", mention_author=False)
-    await evaluar_minimos_semana_anterior()
-    await ctx.reply("✅ Evaluación terminada (revisa logs / MDs enviados).", mention_author=False)
-
-
-@bot.command(name="repararminimos")
-@commands.has_permissions(administrator=True)
-async def repararminimos(ctx):
-    """
-    REPARACIÓN: borra strikes/restricciones por el falso positivo,
-    marca semanas viejas como omitidas y envía disculpa por MD.
-    Uso: !repararminimos
-    """
-    await ctx.reply(
-        "⏳ Reparando strikes, quitando restricciones y enviando disculpas…",
-        mention_author=False
-    )
-
-    # Usuarios que tenían strikes o estaban restringidos
-    cursor.execute("""
-        SELECT DISTINCT user_id FROM function_strikes WHERE strikes > 0
-    """)
-    ids_strikes = {int(r["user_id"]) for r in cursor.fetchall()}
-
-    cursor.execute("""
-        SELECT user_id FROM member_status WHERE status = 'restricted'
-    """)
-    ids_rest = {int(r["user_id"]) for r in cursor.fetchall()}
-
-    afectados = ids_strikes | ids_rest
-
-    # Reset total de strikes
-    cursor.execute("UPDATE function_strikes SET strikes = 0, last_fail_week = NULL, updated_at = ?",
-                   (local_datetime_str(),))
-    # Quitar restringidos
-    cursor.execute("""
-        UPDATE member_status
-        SET status = 'active', restricted_at = NULL, reason = NULL
-        WHERE status = 'restricted'
-    """)
-    # Marcar semanas evaluadas antes del lanzamiento como omitidas (no volver a castigar)
-    for wid in (previous_week_id(), current_week_id(), week_id_from_date(today_local() - timedelta(days=14))):
-        ini, fin = week_date_bounds(wid)
-        if date.fromisoformat(fin) < MINIMOS_ACTIVE_FROM:
-            set_progress_value(
-                f"minimos_evaluados_{wid}",
-                f"skipped_before_{MINIMOS_ACTIVE_FROM}"
-            )
-        else:
-            # borrar flag de la semana actual de evaluación errónea reciente
-            cursor.execute(
-                "DELETE FROM island_progress WHERE key = ?",
-                (f"minimos_evaluados_{wid}",)
-            )
-    # Forzar omitir explícitamente W31 y similares recientes si terminaron antes del 10 ago
-    for delta in range(0, 21):
-        wid = week_id_from_date(today_local() - timedelta(days=delta))
-        _, fin = week_date_bounds(wid)
-        if date.fromisoformat(fin) < MINIMOS_ACTIVE_FROM:
-            set_progress_value(
-                f"minimos_evaluados_{wid}",
-                f"skipped_before_{MINIMOS_ACTIVE_FROM}"
-            )
-    db.commit()
-
-    disculpa = (
-        "🙏 **Disculpas — Endcore Team / Shulker Tracker**\n\n"
-        "La advertencia de **mínimo semanal** que recibiste fue un **error del sistema** "
-        "(se evaluó una semana anterior al inicio oficial de los mínimos).\n\n"
-        "✅ Tus **strikes quedaron en 0**\n"
-        "✅ **No** estás restringido por ese aviso\n"
-        "✅ Puedes **volver a elegir** tu rol (Minero / Obrero / Constructor) y empezar de cero\n\n"
-        f"Los mínimos reales empiezan a contar desde el **{MINIMOS_ACTIVE_FROM.strftime('%d/%m/%Y')}**.\n"
-        "Lamentamos la confusión."
-    )
-
-    enviados = 0
-    fallidos = 0
-    for uid in afectados:
-        try:
-            user = await bot.fetch_user(uid)
-            await user.send(disculpa)
-            enviados += 1
-            await asyncio.sleep(0.4)
-        except Exception:
-            fallidos += 1
-
-    # Si no había registros de strikes pero igual quieres avisar a quienes tienen función
-    if not afectados:
-        cursor.execute("SELECT DISTINCT user_id FROM member_functions")
-        extra = [int(r["user_id"]) for r in cursor.fetchall()]
-        for uid in extra:
-            try:
-                user = await bot.fetch_user(uid)
-                await user.send(disculpa)
-                enviados += 1
-                await asyncio.sleep(0.4)
-            except Exception:
-                fallidos += 1
-
-    await actualizar_panel_funciones()
-    await ctx.reply(
-        f"✅ Reparación lista.\n"
-        f"· Strikes reseteados a 0\n"
-        f"· Restricciones quitadas\n"
-        f"· Semanas previas a `{MINIMOS_ACTIVE_FROM}` marcadas como omitidas\n"
-        f"· Disculpas enviadas: `{enviados}` · fallidas (MD cerrado): `{fallidos}`\n\n"
-        f"Los miembros ya pueden volver a elegir rol en el canal de funciones.",
-        mention_author=False
-    )
-
-
-@bot.command(name="strikes")
-@commands.has_permissions(administrator=True)
-async def strikes_cmd(ctx, member: discord.Member):
-    """Ver strikes de mínimos de un miembro."""
-    lines = []
-    for funcion in ("minero", "obrero"):
-        row = get_strike_row(member.id, funcion)
-        s = int(row["strikes"] or 0) if row else 0
-        lf = row["last_fail_week"] if row else "—"
-        lo = row["last_ok_week"] if row else "—"
-        lines.append(
-            f"{FUNCIONES_TEAM[funcion][1]} **{FUNCIONES_TEAM[funcion][2]}**: "
-            f"`{s}/{MAX_STRIKES_FUNCION}` · fail `{lf}` · ok `{lo}`"
-        )
-    estado = "🚫 RESTRINGIDO" if is_member_restricted(member.id) else "✅ Activo"
-    await ctx.reply(
-        f"Strikes de {member.mention}:\n" + "\n".join(lines) + f"\nEstado: {estado}",
-        mention_author=False
-    )
-
-
-@bot.command(name="resetstrikes")
-@commands.has_permissions(administrator=True)
-async def resetstrikes(ctx, member: discord.Member, funcion: str = "all"):
-    """Resetea strikes. Uso: !resetstrikes @user [minero|obrero|all]"""
-    f = (funcion or "all").lower()
-    targets = ["minero", "obrero"] if f == "all" else [f]
-    for t in targets:
-        if t not in ("minero", "obrero"):
-            await ctx.reply("❌ Función: `minero`, `obrero` o `all`.", mention_author=False)
-            return
-        set_strikes(member.id, t, 0)
-    await ctx.reply(f"✅ Strikes reseteados para {member.mention} (`{f}`).", mention_author=False)
-
-
-@bot.command(name="restringidos")
-@commands.has_permissions(administrator=True)
-async def restringidos_cmd(ctx):
-    """Lista usuarios restringidos por mínimos."""
-    cursor.execute("""
-        SELECT user_id, username, restricted_at, reason
-        FROM member_status
-        WHERE status = 'restricted'
-        ORDER BY restricted_at DESC
-    """)
-    rows = cursor.fetchall()
-    if not rows:
-        await ctx.reply("ℹ️ No hay usuarios restringidos.", mention_author=False)
-        return
-    lines = [
-        f"• <@{r['user_id']}> — `{r['restricted_at']}` — {r['reason'] or '—'}"
-        for r in rows[:30]
-    ]
-    await ctx.reply("🚫 **Restringidos:**\n" + "\n".join(lines), mention_author=False)
-
-
-@bot.command(name="quitarrestriccion")
-@commands.has_permissions(administrator=True)
-async def quitarrestriccion(ctx, member: discord.Member):
-    """Quita el estado restringido de un miembro."""
-    clear_member_restricted(member.id)
-    if ROLE_RESTRINGIDO_ID and ctx.guild:
-        rol = ctx.guild.get_role(ROLE_RESTRINGIDO_ID)
-        if rol and rol in member.roles:
-            try:
-                await member.remove_roles(rol, reason="Restricción removida por staff")
-            except Exception:
-                pass
-    for funcion in ("minero", "obrero"):
-        set_strikes(member.id, funcion, 0)
-    await ctx.reply(
-        f"✅ {member.mention} ya no está restringido (strikes en 0).",
-        mention_author=False
-    )
-
-
-@bot.command(name="forzarquitarfuncion")
-@commands.has_permissions(administrator=True)
-async def forzarquitarfuncion(ctx, member: discord.Member, funcion: str):
-    """
-    Quita una función ignorando el candado de 8 días.
-    Uso: !forzarquitarfuncion @user minero|obrero|constructor
-    """
-    f = (funcion or "").strip().lower()
-    if f not in FUNCIONES_TEAM:
-        await ctx.reply("❌ Función: `minero`, `obrero` o `constructor`.", mention_author=False)
-        return
-
-    role_id, emoji, label, _ = FUNCIONES_TEAM[f]
-    set_user_function(member.id, member.display_name, f, False)
-    role = ctx.guild.get_role(role_id) if ctx.guild else None
-    if role and role in member.roles:
-        try:
-            await member.remove_roles(role, reason=f"Staff forzó quitar {label}")
-        except Exception as e:
-            await ctx.reply(f"⚠️ DB actualizada pero no pude quitar el rol Discord: `{e}`", mention_author=False)
-            return
-
-    await ctx.reply(
-        f"✅ Se quitó **{emoji} {label}** a {member.mention} (candado ignorado).",
-        mention_author=False
-    )
-    await actualizar_panel_funciones()
-
 
 
 # ===============================
@@ -7021,7 +6371,7 @@ async def on_ready():
     await actualizar_panel_stock()
     await actualizar_panel_cumpleanos()
     await anunciar_cumpleanos_del_dia()
-    await actualizar_panel_funciones()
+    await actualizar_panel_labores()
 
 # ===============================
 # ERROR GLOBAL
