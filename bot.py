@@ -289,6 +289,7 @@ class ShulkerBot(commands.Bot):
         self.add_view(LaboresPanelView())
         self.add_view(ReporteLaborPanelView())
         self.add_dynamic_items(ReporteAccion)
+        self.add_view(AnuncioView())
         self.add_view(EncuestaDecisionView())
         print("✅ Vistas persistentes registradas en setup_hook")
 
@@ -1705,6 +1706,13 @@ async def crearroles(ctx):
                 ecr = guild.get_role(ROLE_ECR_ID)
         except discord.HTTPException as ex:
             hechos.append(f"❌ {deseado}: {ex}")
+    canal_labores = guild.get_channel(FUNCIONES_CHANNEL_ID)
+    if canal_labores and canal_labores.name != "🎯・elige-tu-labor":
+        try:
+            await canal_labores.edit(name="🎯・elige-tu-labor", reason="Sistema de labores ECR")
+            hechos.append("✏️ Canal renombrado a 🎯・elige-tu-labor")
+        except discord.HTTPException as ex:
+            hechos.append(f"❌ No pude renombrar el canal de labores: {ex}")
     db.commit()
     await ctx.reply("🎭 **Roles listos**\n" + ("\n".join(hechos) or "Todo ya estaba creado.")
                     + "\n\nSigue con `!sincronizarrangos` para darle su rango a todos los ECR.", mention_author=False)
@@ -2253,6 +2261,168 @@ async def cerrarsemana(ctx):
     """Admin: fuerza el cierre de la semana pasada (normalmente es automático)."""
     n = await cerrar_semana(semana_id(today_local() - timedelta(days=7)))
     await ctx.reply(f"✅ Semana pasada cerrada · {n} miembros con bono.", mention_author=False)
+
+
+# ===============================
+# ANUNCIO DE LA NUEVA ETAPA (#importante)
+# ===============================
+IMPORTANTE_CHANNEL_ID = 1465000507528712484
+
+
+def _link_canal(guild: discord.Guild, cid: int) -> str | None:
+    return f"https://discord.com/channels/{guild.id}/{cid}" if cid and guild.get_channel(cid) else None
+
+
+def construir_embeds_anuncio(guild: discord.Guild) -> list[discord.Embed]:
+    labores_txt = " · ".join(f"{v[0]} {v[1]}" for v in LABORES.values())
+    cid_rep = int(get_progress_value("canal_reportar_labor", "0") or 0)
+    cid_top = int(get_progress_value("canal_top_puntos", "0") or 0)
+    rep = f"<#{cid_rep}>" if cid_rep else "📸・reportar-labor"
+    top = f"<#{cid_top}>" if cid_top else "⭐・top-puntos"
+
+    portada = discord.Embed(
+        title="⚡ ENDCORE TEAM · Empieza la nueva etapa",
+        description=(
+            "Gracias a cada uno de los que respondió la encuesta. **Leímos todas las respuestas**, "
+            "y con ellas armamos esto. Sin metas forzadas, sin strikes: **aquí se premia lo que haces.**"
+        ),
+        color=0x9B59B6,
+    )
+    if guild.icon:
+        portada.set_thumbnail(url=guild.icon.url)
+
+    como = discord.Embed(color=0x9B59B6)
+    como.add_field(
+        name="🎯 1 · Elige tu labor",
+        value=f"En <#{FUNCIONES_CHANNEL_ID}> eliges **hasta {MAX_LABORES}** y las cambias cuando quieras.\n{labores_txt}",
+        inline=False,
+    )
+    como.add_field(
+        name="⭐ 2 · Aporta y gana PA",
+        value=(
+            f"🧱 **End:** se cuenta sola · 1 PA cada {pa_valor('shulkers_por_pa')} shulkers\n"
+            f"🎨 **Decoración, expansión, parcelas, eventos:** captura en {rep} · "
+            f"`{pa_valor('pequeno')}` / `{pa_valor('mediano')}` / `{pa_valor('grande')}` PA\n"
+            f"🎟️ **Pases:** según tu puesto en el top · hasta `{pa_valor('pase_top1')}` PA"
+        ),
+        inline=False,
+    )
+    como.add_field(
+        name="🏅 3 · Sube de rango",
+        value=" · ".join(f"{r[1]} {r[2]} `{r[3]:,}`" for r in RANGOS) + "\n*Tus PA nunca bajan. Cada rango tiene su color en el servidor.*",
+        inline=False,
+    )
+    como.add_field(
+        name="🔥 La constancia paga",
+        value=(
+            f"Cada semana seguida aportando suma **+{pa_valor('racha_pct')}%** de bono (hasta +{pa_valor('racha_max_pct')}%).\n"
+            f"Con `!compromiso <PA>` te pones una meta semanal: si la cumples, **+{pa_valor('compromiso')} PA**."
+        ),
+        inline=False,
+    )
+    como.add_field(
+        name="🏆 Tops renovados",
+        value=f"Rankings más limpios en las islas y en la End, y el nuevo ranking de puntos en {top}.",
+        inline=False,
+    )
+    como.set_footer(text="ENDCORE TEAM · usa los botones de abajo 👇")
+    return [portada, como]
+
+
+class AnuncioView(discord.ui.View):
+    """Botones persistentes del anuncio: explicaciones privadas + accesos directos."""
+
+    def __init__(self, guild: discord.Guild | None = None):
+        super().__init__(timeout=None)
+        if guild:
+            for emoji, label, cid in (
+                ("🎯", "Elegir labor", FUNCIONES_CHANNEL_ID),
+                ("📸", "Reportar labor", int(get_progress_value("canal_reportar_labor", "0") or 0)),
+                ("⭐", "Top de puntos", int(get_progress_value("canal_top_puntos", "0") or 0)),
+            ):
+                url = _link_canal(guild, cid)
+                if url:
+                    self.add_item(discord.ui.Button(label=label, emoji=emoji, url=url, row=1))
+
+    @discord.ui.button(label="Mi perfil", emoji="👤", style=discord.ButtonStyle.primary, custom_id="anuncio_perfil_v1", row=0)
+    async def perfil_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_message(embed=construir_embed_perfil(interaction.user), ephemeral=True)
+
+    @discord.ui.button(label="¿Cuánto vale cada cosa?", emoji="⚖️", style=discord.ButtonStyle.secondary, custom_id="anuncio_valores_v1", row=0)
+    async def valores_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        tops = " · ".join(f"Top {i} `{pa_valor(f'pase_top{i}')}`" for i in range(1, 11))
+        await interaction.response.send_message(
+            "⚖️ **Valores de PA**\n"
+            f"🧱 End colocada o aportada: 1 PA cada `{pa_valor('shulkers_por_pa')}` shulkers\n"
+            f"🎨 Reportes: Pequeño `{pa_valor('pequeno')}` · Mediano `{pa_valor('mediano')}` · Grande `{pa_valor('grande')}`\n"
+            f"🎉 Organizar un evento: `{pa_valor('evento')}`\n"
+            f"🎟️ Pases: {tops} · participación `{pa_valor('pase_participacion')}`\n"
+            f"🔥 Racha: +{pa_valor('racha_pct')}% por semana (máx. +{pa_valor('racha_max_pct')}%) · 🎯 Compromiso cumplido: +{pa_valor('compromiso')}",
+            ephemeral=True,
+        )
+
+    @discord.ui.button(label="Preguntas frecuentes", emoji="❓", style=discord.ButtonStyle.secondary, custom_id="anuncio_faq_v1", row=0)
+    async def faq_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_message(
+            "❓ **Preguntas frecuentes**\n\n"
+            "**¿Pierdo puntos si una semana no puedo jugar?** No. Tus PA nunca bajan; solo se corta la racha.\n"
+            "**¿Tengo que reportar la End?** No, se cuenta sola al registrar shulkers o End aportada.\n"
+            f"**¿Puedo cambiar de labor?** Sí, cuando quieras, hasta {MAX_LABORES} a la vez.\n"
+            "**¿Quién aprueba los reportes?** El staff, con la captura que subes.\n"
+            "**¿Y si reporto algo falso?** Se quitan los PA y puede haber sanción.\n"
+            "**¿Dónde veo cómo voy?** `!perfil` o el botón 👤 Mi perfil.",
+            ephemeral=True,
+        )
+
+
+class AnuncioConfirmarView(discord.ui.View):
+    def __init__(self, autor_id: int):
+        super().__init__(timeout=300)
+        self.autor_id = autor_id
+
+    async def _publicar(self, interaction: discord.Interaction, mencionar: bool):
+        if interaction.user.id != self.autor_id:
+            await interaction.response.send_message("Solo quien lanzó el comando puede publicar.", ephemeral=True)
+            return
+        canal = interaction.guild.get_channel(IMPORTANTE_CHANNEL_ID)
+        if not canal:
+            await interaction.response.send_message("❌ No encontré el canal de importante.", ephemeral=True)
+            return
+        self.stop()
+        msg = await canal.send(
+            content="@everyone" if mencionar else None,
+            embeds=construir_embeds_anuncio(interaction.guild),
+            view=AnuncioView(interaction.guild),
+            allowed_mentions=discord.AllowedMentions(everyone=mencionar),
+        )
+        await interaction.response.edit_message(content=f"✅ Anuncio publicado: {msg.jump_url}", embeds=[], view=None)
+
+    @discord.ui.button(label="Publicar con @everyone", style=discord.ButtonStyle.success, emoji="📢")
+    async def con_ping(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._publicar(interaction, True)
+
+    @discord.ui.button(label="Publicar sin mención", style=discord.ButtonStyle.primary)
+    async def sin_ping(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._publicar(interaction, False)
+
+    @discord.ui.button(label="Cancelar", style=discord.ButtonStyle.secondary)
+    async def cancelar(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.autor_id:
+            return
+        self.stop()
+        await interaction.response.edit_message(content="Cancelado. No se publicó nada.", embeds=[], view=None)
+
+
+@bot.command(name="anunciarnuevaetapa")
+@commands.has_permissions(administrator=True)
+async def anunciarnuevaetapa(ctx):
+    """Muestra la vista previa del anuncio y lo publica en #importante al confirmar."""
+    await ctx.reply(
+        "👀 **Vista previa** (así se verá en #importante). Elige cómo publicarlo:",
+        embeds=construir_embeds_anuncio(ctx.guild),
+        view=AnuncioConfirmarView(ctx.author.id),
+        mention_author=False,
+    )
 
 
 async def obtener_mensaje_fijo(channel: discord.TextChannel, tipo: str):
