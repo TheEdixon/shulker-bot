@@ -312,7 +312,7 @@ def discord_ts(dt: datetime | date | None = None, style: str = "f") -> str:
 
 
 def footer_hora_local() -> str:
-    return f"Actualizado {discord_ts(None, 'f')} · tu hora local"
+    return f"Actualizado {local_now().strftime('%d/%m %H:%M')} (hora Chile)"
 
 # ===============================
 # TABLAS
@@ -2500,180 +2500,16 @@ async def actualizar_panel_progreso():
 # ===============================
 # RANKINGS
 # ===============================
-async def crear_embed_ranking(
-    titulo,
-    emoji,
-    color,
-    datos,
-    footer,
-    total_periodo_shulkers: int,
-    mostrar_equivalencias: bool = True,
-    unidad: str = "shulkers"
-):
+def _top_compacto(datos, limite: int = 5) -> str:
+    """Una línea por persona: medalla, nombre y total."""
     if not datos:
-        ranking_text = "_Sin registros aún_"
-        maximo = 0
-    else:
-        maximo = int(datos[0]["s"] or 0)
-        lines = []
-
-        for i, row in enumerate(datos, start=1):
-            user = cortar_nombre(row["username"], 20)
-            total = int(row["s"] or 0)
-
-            if i == 1:
-                medalla = "🥇"
-            elif i == 2:
-                medalla = "🥈"
-            elif i == 3:
-                medalla = "🥉"
-            else:
-                medalla = "▫️"
-
-            porcentaje = int(round((total / maximo) * 100)) if maximo > 0 else 0
-            bar = barra_progreso(total, maximo, largo=12)
-
-            lines.append(
-                f"{medalla} **{user}**\n\n"
-                f"{total} {unidad} • {porcentaje}%\n"
-                f"{bar}"
-            )
-
-        ranking_text = "\n\n".join(lines)
-
-    embed = discord.Embed(
-        title=f"{emoji} {titulo}",
-        description=ranking_text,
-        color=color,
-        timestamp=utc_now()
-    )
-
-    if mostrar_equivalencias:
-        stacks, niveles, pv, resto = equivalencias(total_periodo_shulkers)
-
-        resumen = (
-            f"`{format_number(total_periodo_shulkers)}` SHULKERS • "
-            f"`{format_number(niveles)}` NIVELES • "
-            f"`{pv}` PVS"
-        )
-
-        embed.add_field(name="📊 RESUMEN", value=resumen, inline=False)
-        embed.add_field(name="📦 TOTAL", value=f"`{format_number(total_periodo_shulkers)}` SHULKERS", inline=True)
-        embed.add_field(name="⚖ EQUIVALENTE", value=f"`{pv}` PVS + `{resto}` SHULKERS", inline=True)
-    else:
-        embed.add_field(
-            name="📦 TOTAL",
-            value=f"`{format_number(total_periodo_shulkers)}` {unidad.upper()}",
-            inline=False
-        )
-
-    embed.set_footer(text=f"{footer} | {footer_hora_local()}")
-    return embed
-
-async def crear_embed_ranking_mes_pasado_gamer(
-    titulo,
-    emoji,
-    color,
-    datos,
-    footer,
-    total_periodo_valor: int,
-    mostrar_equivalencias: bool = True,
-    unidad: str = "shulkers"
-):
-    if not datos:
-        descripcion = (
-            "💤 **Temporada cerrada**\n"
-            "Nadie dejó marca en este periodo.\n"
-            "El próximo mes puede ser tuyo."
-        )
-    else:
-        top1 = cortar_nombre(datos[0]["username"], 20)
-        top1_total = int(datos[0]["s"] or 0)
-        lineas = [
-            f"👑 **MVP del mes pasado:** **{top1}** con **{format_number(top1_total)} {unidad}**",
-            "",
-            "⚔️ **Tabla de guerra:**"
-        ]
-
-        maximo = int(datos[0]["s"] or 0)
-        iconos = ["👑", "🔥", "⚡", "🎯", "🛡️"]
-
-        for i, row in enumerate(datos, start=1):
-            user = cortar_nombre(row["username"], 20)
-            total = int(row["s"] or 0)
-            porcentaje = int(round((total / maximo) * 100)) if maximo > 0 else 0
-            barra = barra_progreso(total, maximo, largo=10)
-            icono = iconos[i - 1] if i <= len(iconos) else "✨"
-            lineas.append(
-                f"{icono} **#{i} {user}** — **{format_number(total)} {unidad}**\n"
-                f"`Poder: {porcentaje}%` {barra}"
-            )
-
-        descripcion = "\n\n".join(lineas)
-
-    embed = discord.Embed(
-        title=f"{emoji} {titulo}",
-        description=descripcion,
-        color=color,
-        timestamp=utc_now()
-    )
-
-    if mostrar_equivalencias:
-        stacks, niveles, pv, resto = equivalencias(total_periodo_valor)
-        embed.add_field(
-            name="🎮 Botín total del evento",
-            value=(
-                f"`{format_number(total_periodo_valor)}` SHULKERS\n"
-                f"`{format_number(niveles)}` NIVELES\n"
-                f"`{pv}` PVS + `{resto}` SHULKERS"
-            ),
-            inline=False
-        )
-        embed.add_field(name="🏆 Estado", value="`TEMPORADA CERRADA`", inline=True)
-        embed.add_field(name="💥 Impacto", value=f"`{pv}` PVS", inline=True)
-    else:
-        embed.add_field(
-            name="💎 Botín total del evento",
-            value=f"`{format_number(total_periodo_valor)}` {unidad.upper()}",
-            inline=False
-        )
-        embed.add_field(name="🏆 Estado", value="`TEMPORADA CERRADA`", inline=True)
-        embed.add_field(name="🚀 Aporte", value=f"`{format_number(total_periodo_valor)}` {unidad.upper()}", inline=True)
-
-    embed.set_footer(text=f"{footer} | {footer_hora_local()}")
-    return embed
-
-
-def _lineas_top_espaciado(datos, unidad: str = "shulkers", limite: int = 5) -> str:
-    """Top con más aire entre filas para que no se vea amontonado."""
-    if not datos:
-        return f"_{em('sparkle')} Sin registros aún_"
-    maximo = int(datos[0]["s"] or 0)
-    iconos = [
-        em("medal1"),
-        em("medal2"),
-        em("medal3"),
-        em("blue"),
-        em("violet"),
-    ]
-    lines = []
+        return "*Aún sin registros*"
+    medallas = ["🥇", "🥈", "🥉"]
+    lineas = []
     for i, row in enumerate(datos[:limite], start=1):
-        user = cortar_nombre(row["username"], 18)
-        total = int(row["s"] or 0)
-        pct = int(round((total / maximo) * 100)) if maximo > 0 else 0
-        icono = iconos[i - 1] if i <= len(iconos) else f"`#{i}`"
-        bar = barra_progreso(total, maximo, largo=10)
-        lines.append(
-            f"{icono}  **{user}**\n"
-            f"　　`{format_number(total)}` {unidad}  ·  **{pct}%**\n"
-            f"　　{bar}"
-        )
-    return "\n\n".join(lines)
-
-
-def _sep_field(embed: discord.Embed):
-    """Separador visual entre secciones del embed."""
-    embed.add_field(name="\u200b", value=f"{em('black')} ──────────────── {em('black')}", inline=False)
+        icono = medallas[i - 1] if i <= 3 else f"`{i}.`"
+        lineas.append(f"{icono} **{cortar_nombre(row['username'], 14)}** · `{format_number(int(row['s'] or 0))}`")
+    return "\n".join(lineas)
 
 
 async def crear_embed_ranking_completo(
@@ -2692,77 +2528,48 @@ async def crear_embed_ranking_completo(
     mostrar_equivalencias: bool = True,
     unidad: str = "shulkers",
 ):
-    """Un solo embed: mes actual + semana + mes pasado (más espaciado)."""
+    """Ranking minimalista: mes y semana en dos columnas, totales y MVP del mes pasado."""
+    hoy = today_local()
     embed = discord.Embed(
         title=titulo,
-        description=(
-            f"{em('sparkle')} **RANKING UNIFICADO DEL TEAM** {em('sparkle')}\n"
-            f"Mes actual · Semana · Mes pasado\n"
-            f"{em('black')} ──────────────────── {em('black')}"
-        ),
+        description=f"**{MESES_ES[hoy.month].capitalize()} {hoy.year}** · semana desde el {inicio_semana.day} de {MESES_ES[inicio_semana.month].lower()}",
         color=color,
-        timestamp=utc_now()
+        timestamp=utc_now(),
     )
+    guild = bot.guilds[0] if bot.guilds else None
+    if guild and guild.icon:
+        embed.set_thumbnail(url=guild.icon.url)
 
-    embed.add_field(
-        name=f"{em('crown')}  TEMPORADA ACTUAL  ·  MES",
-        value=_lineas_top_espaciado(mensual, unidad),
-        inline=False
-    )
-    _sep_field(embed)
-
-    embed.add_field(
-        name=f"{em('bugnet')}  GUERRA SEMANAL  ·  DESDE {inicio_semana}",
-        value=_lineas_top_espaciado(semanal, unidad),
-        inline=False
-    )
-    _sep_field(embed)
-
-    if mes_pasado:
-        mvp = cortar_nombre(mes_pasado[0]["username"], 18)
-        mvp_t = int(mes_pasado[0]["s"] or 0)
-        pasado_txt = (
-            f"{em('booster')} **MVP:** **{mvp}** — `{format_number(mvp_t)}` {unidad}\n\n"
-            + _lineas_top_espaciado(mes_pasado, unidad)
-        )
-    else:
-        pasado_txt = f"_{em('sparkle')} Nadie dejó marca el mes pasado_"
-    embed.add_field(
-        name=f"{em('trophy')}  LEYENDAS DEL MES PASADO  ·  {inicio_mes_pasado} → {fin_mes_pasado}",
-        value=pasado_txt[:1024],
-        inline=False
-    )
-    _sep_field(embed)
+    embed.add_field(name="🏆 Este mes", value=_top_compacto(mensual), inline=True)
+    embed.add_field(name="⚔️ Esta semana", value=_top_compacto(semanal), inline=True)
 
     if mostrar_equivalencias:
         _, niv_m, pv_m, rest_m = equivalencias(total_mensual)
-        _, niv_s, pv_s, rest_s = equivalencias(total_semanal)
-        _, niv_p, pv_p, rest_p = equivalencias(total_mes_pasado)
-        embed.add_field(
-            name=f"{em('chart')}  TOTALES DEL PERIODO",
-            value=(
-                f"**MES**\n"
-                f"　`{format_number(total_mensual)}` shulkers\n"
-                f"　`{format_number(niv_m)}` niveles  ·  `{pv_m}` PVs + `{rest_m}`\n\n"
-                f"**SEMANA**\n"
-                f"　`{format_number(total_semanal)}` shulkers  ·  `{pv_s}` PVs + `{rest_s}`\n\n"
-                f"**MES PASADO**\n"
-                f"　`{format_number(total_mes_pasado)}` shulkers  ·  `{pv_p}` PVs + `{rest_p}`"
-            ),
-            inline=False
+        _, _, pv_s, rest_s = equivalencias(total_semanal)
+        totales = (
+            f"**Mes** · `{format_number(total_mensual)}` {unidad} · `{pv_m}` PV + `{rest_m}` · `{format_number(niv_m)}` niveles\n"
+            f"**Semana** · `{format_number(total_semanal)}` {unidad} · `{pv_s}` PV + `{rest_s}`"
         )
     else:
+        totales = (
+            f"**Mes** · `{format_number(total_mensual)}` {unidad}\n"
+            f"**Semana** · `{format_number(total_semanal)}` {unidad}"
+        )
+    embed.add_field(name="📊 Totales del team", value=totales, inline=False)
+
+    # El mes pasado solo se muestra si de verdad hubo registros (evita rangos falsos tras reiniciar la DB).
+    if mes_pasado and fin_mes_pasado < hoy.replace(day=1):
+        mvp = mes_pasado[0]
         embed.add_field(
-            name=f"{em('chart')}  TOTALES DEL PERIODO",
+            name=f"👑 MVP de {MESES_ES[fin_mes_pasado.month].lower()}",
             value=(
-                f"**MES**  ·  `{format_number(total_mensual)}` {unidad}\n\n"
-                f"**SEMANA**  ·  `{format_number(total_semanal)}` {unidad}\n\n"
-                f"**MES PASADO**  ·  `{format_number(total_mes_pasado)}` {unidad}"
+                f"**{cortar_nombre(mvp['username'], 18)}** · `{format_number(int(mvp['s'] or 0))}` {unidad}"
+                f" · total del team `{format_number(total_mes_pasado)}`"
             ),
-            inline=False
+            inline=False,
         )
 
-    embed.set_footer(text=footer_hora_local())
+    embed.set_footer(text="ENDCORE TEAM · se actualiza solo")
     return embed
 
 
@@ -2845,8 +2652,8 @@ async def actualizar_todos_los_ranking():
         )
 
         embed = await crear_embed_ranking_completo(
-            f"{em('island')}  ISLA PRINCIPAL  —  RANKING",
-            discord.Color.purple(),
+            "🏝️  Isla Principal · Ranking",
+            discord.Color(0x3498DB),
             mensual,
             semanal,
             mensual_pasado,
@@ -2933,8 +2740,8 @@ async def actualizar_rankings_secundaria():
         )
 
         embed = await crear_embed_ranking_completo(
-            f"{em('leaf')}  ISLA SECUNDARIA  —  RANKING",
-            discord.Color.teal(),
+            "🌿  Isla Secundaria · Ranking",
+            discord.Color(0x2ECC71),
             mensual,
             semanal,
             mensual_pasado,
@@ -3186,8 +2993,8 @@ async def actualizar_rankings_end():
         )
 
         embed = await crear_embed_ranking_completo(
-            f"{em('rock')}  END APORTADA  —  RANKING",
-            discord.Color.dark_gray(),
+            "🔮  End Aportada · Ranking",
+            discord.Color(0x9B59B6),
             mensual,
             semanal,
             mensual_pasado,
