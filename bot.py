@@ -94,6 +94,9 @@ PA_DEFAULTS = {
     "mediano": 30,
     "grande": 60,
     "evento": 50,
+    "compromiso": 10,       # bono por cumplir el compromiso semanal
+    "racha_pct": 10,        # +10% por cada semana seguida aportando…
+    "racha_max_pct": 50,    # …hasta +50%
     "pase_participacion": 20,
     "pase_top1": 250, "pase_top2": 200, "pase_top3": 170, "pase_top4": 140, "pase_top5": 120,
     "pase_top6": 100, "pase_top7": 85, "pase_top8": 70, "pase_top9": 60, "pase_top10": 50,
@@ -1485,6 +1488,7 @@ async def otorgar_pa_end(guild: discord.Guild | None, user_id: int, username: st
             member = guild.get_member(user_id)
             if member:
                 await actualizar_rango(member)
+            await actualizar_ranking_puntos()
     except Exception as e:
         print(f"⚠️ No pude otorgar PA de End a {username}: {e}")
 
@@ -1607,6 +1611,13 @@ def construir_embed_perfil(user: discord.abc.User) -> discord.Embed:
     e.add_field(name="Rango", value=f"**{rango[2]}**", inline=True)
     e.add_field(name="PA totales", value=f"`{pa:,}`", inline=True)
     e.add_field(name="PA este mes", value=f"`{pa_mes:,}`", inline=True)
+    racha = racha_actual(user.id)
+    e.add_field(
+        name="🔥 Racha",
+        value=(f"**{racha}** {'semana' if racha == 1 else 'semanas'} seguidas · próximo bono **+{pct_racha(racha + 1)}%**"
+               if racha else "Aporta esta semana para empezar tu racha"),
+        inline=False,
+    )
     if sig:
         falta = sig[3] - pa
         avance = pa - rango[3]
@@ -1734,6 +1745,7 @@ async def darpuntos(ctx, member: discord.Member, cantidad: int, *, motivo: str):
     await log_staff_action("pa_otorgados", None, member.id, str(member), ctx.author.id, str(ctx.author), cantidad, motivo)
     await ctx.reply(f"✅ +**{cantidad} PA** para {member.mention} · total `{total:,}` · {motivo}", mention_author=False)
     await actualizar_rango(member)
+    await actualizar_ranking_puntos()
 
 
 @bot.command(name="quitarpuntos")
@@ -1968,6 +1980,8 @@ async def resolver_reporte(interaction: discord.Interaction, row, status: str, p
             pass
         if status == "approved":
             await actualizar_rango(member)
+    if status == "approved":
+        asyncio.create_task(actualizar_ranking_puntos())
 
 
 def vista_revision_reporte(rid: int, modo: str) -> discord.ui.View:
@@ -2038,6 +2052,207 @@ async def actualizar_panel_reportes():
         print("✅ Panel de reportes de labor actualizado")
     except Exception as e:
         print(f"❌ Error en actualizar_panel_reportes: {e}")
+
+
+# ===============================
+# TOP DE PUNTOS + RACHAS + COMPROMISO SEMANAL
+# ===============================
+cursor.execute("""
+CREATE TABLE IF NOT EXISTS rachas (
+    user_id INTEGER PRIMARY KEY,
+    semanas INTEGER NOT NULL DEFAULT 0,
+    ultima_semana TEXT
+)
+""")
+cursor.execute("""
+CREATE TABLE IF NOT EXISTS compromisos (
+    user_id INTEGER NOT NULL,
+    semana TEXT NOT NULL,
+    meta INTEGER NOT NULL,
+    PRIMARY KEY (user_id, semana)
+)
+""")
+db.commit()
+
+FUENTES_BONUS = ("bonus_racha", "bonus_compromiso")
+
+
+def semana_id(d: date) -> str:
+    y, w, _ = d.isocalendar()
+    return f"{y}-W{w:02d}"
+
+
+def semana_rango(sid: str) -> tuple[str, str]:
+    y, w = sid.split("-W")
+    lunes = date.fromisocalendar(int(y), int(w), 1)
+    return lunes.isoformat(), (lunes + timedelta(days=7)).isoformat()
+
+
+def pa_ganados_en(user_id: int, desde: str, hasta: str) -> int:
+    """PA ganados por aportes (sin contar bonos) en [desde, hasta)."""
+    cursor.execute(
+        f"SELECT COALESCE(SUM(cantidad), 0) AS t FROM puntos WHERE user_id = ? AND created_at >= ? AND created_at < ? "
+        f"AND cantidad > 0 AND fuente NOT IN ({','.join('?' * len(FUENTES_BONUS))})",
+        (user_id, desde, hasta, *FUENTES_BONUS),
+    )
+    return int(cursor.fetchone()["t"])
+
+
+def racha_actual(user_id: int) -> int:
+    """Semanas seguidas aportando, contando hasta la semana pasada."""
+    cursor.execute("SELECT semanas, ultima_semana FROM rachas WHERE user_id = ?", (user_id,))
+    r = cursor.fetchone()
+    if not r or r["ultima_semana"] != semana_id(today_local() - timedelta(days=7)):
+        return 0
+    return int(r["semanas"])
+
+
+def pct_racha(semanas: int) -> int:
+    """Bono para la semana número `semanas` seguida: la 1ª no tiene bono, cada una suma hasta el máximo."""
+    return min(pa_valor("racha_pct") * max(semanas - 1, 0), pa_valor("racha_max_pct"))
+
+
+async def cerrar_semana(sid: str) -> int:
+    """Da bonos de racha y compromiso de la semana `sid`. Idempotente. Devuelve cuántos miembros recibieron bono."""
+    flag = f"semana_cerrada_{sid}"
+    if get_progress_value(flag, ""):
+        return 0
+    desde, hasta = semana_rango(sid)
+    anterior = semana_id(date.fromisoformat(desde) - timedelta(days=7))
+    cursor.execute(
+        f"SELECT user_id, MAX(username) AS username FROM puntos WHERE created_at >= ? AND created_at < ? "
+        f"AND cantidad > 0 AND fuente NOT IN ({','.join('?' * len(FUENTES_BONUS))}) GROUP BY user_id",
+        (desde, hasta, *FUENTES_BONUS),
+    )
+    aportaron = cursor.fetchall()
+    premiados = []
+    for r in aportaron:
+        uid, nombre = int(r["user_id"]), r["username"]
+        ganados = pa_ganados_en(uid, desde, hasta)
+        cursor.execute("SELECT semanas, ultima_semana FROM rachas WHERE user_id = ?", (uid,))
+        prev = cursor.fetchone()
+        semanas = int(prev["semanas"]) + 1 if prev and prev["ultima_semana"] == anterior else 1
+        cursor.execute(
+            "INSERT OR REPLACE INTO rachas (user_id, semanas, ultima_semana) VALUES (?, ?, ?)", (uid, semanas, sid)
+        )
+        partes = []
+        bono = ganados * pct_racha(semanas) // 100
+        if bono:
+            sumar_pa(uid, nombre, bono, "bonus_racha", ref=sid, motivo=f"racha de {semanas} semanas (+{pct_racha(semanas)}%)")
+            partes.append(f"🔥 racha de **{semanas} semanas**: +{bono} PA")
+        cursor.execute("SELECT meta FROM compromisos WHERE user_id = ? AND semana = ?", (uid, sid))
+        c = cursor.fetchone()
+        if c and ganados >= int(c["meta"]):
+            sumar_pa(uid, nombre, pa_valor("compromiso"), "bonus_compromiso", ref=sid, motivo=f"compromiso de {c['meta']} PA cumplido")
+            partes.append(f"🎯 compromiso cumplido: +{pa_valor('compromiso')} PA")
+        if partes:
+            premiados.append((uid, partes))
+    set_progress_value(flag, local_now().isoformat())
+    db.commit()
+    guild = bot.guilds[0] if bot.guilds else None
+    for uid, partes in premiados:
+        member = guild.get_member(uid) if guild else None
+        if not member:
+            continue
+        try:
+            await member.send("**Cierre de semana ECR**\n" + "\n".join(partes))
+        except discord.HTTPException:
+            pass
+        await actualizar_rango(member)
+    print(f"✅ Semana {sid} cerrada: {len(aportaron)} aportaron, {len(premiados)} con bono")
+    return len(premiados)
+
+
+async def actualizar_ranking_puntos():
+    try:
+        guild = bot.guilds[0] if bot.guilds else None
+        if not guild:
+            return
+        channel = await canal_sistema(guild, "top_puntos", "⭐・top-puntos", "contribuciones")
+        if not channel:
+            return
+        hoy = today_local()
+        inicio_mes = hoy.replace(day=1).isoformat()
+        cursor.execute(
+            "SELECT user_id, MAX(username) AS username, SUM(cantidad) AS s FROM puntos WHERE created_at >= ? "
+            "GROUP BY user_id HAVING s > 0 ORDER BY s DESC LIMIT 5",
+            (inicio_mes,),
+        )
+        mes = cursor.fetchall()
+        cursor.execute(
+            "SELECT user_id, MAX(username) AS username, SUM(cantidad) AS s FROM puntos "
+            "GROUP BY user_id HAVING s > 0 ORDER BY s DESC LIMIT 5"
+        )
+        total = cursor.fetchall()
+        e = discord.Embed(
+            title="⭐  Puntos de Aporte · Ranking",
+            description=f"**{MESES_ES[hoy.month]} {hoy.year}** · todas las labores suman",
+            color=0xF1C40F,
+            timestamp=utc_now(),
+        )
+        if guild.icon:
+            e.set_thumbnail(url=guild.icon.url)
+        e.add_field(name="🏆 Este mes", value=_top_compacto(mes), inline=True)
+        e.add_field(name="👑 Histórico", value=_top_compacto(total), inline=True)
+        e.add_field(
+            name="Rangos",
+            value=" · ".join(f"{r[1]} {r[2]} `{r[3]:,}`" for r in RANGOS),
+            inline=False,
+        )
+        e.set_footer(text="ENDCORE TEAM · !perfil para ver tus PA")
+        msg = await obtener_mensaje_fijo(channel, "ranking_puntos")
+        await msg.edit(content=None, embed=e)
+    except Exception as ex:
+        print(f"❌ Error en actualizar_ranking_puntos: {ex}")
+
+
+async def tareas_puntos_periodicas():
+    """Cada hora: cierra la semana pasada (una sola vez) y refresca el top de puntos."""
+    await cerrar_semana(semana_id(today_local() - timedelta(days=7)))
+    await actualizar_ranking_puntos()
+
+
+@bot.command(name="compromiso")
+async def compromiso(ctx, meta: int | None = None):
+    """!compromiso 80 → te comprometes a ganar 80 PA esta semana (bono si lo cumples). Sin número: tu progreso."""
+    sid = semana_id(today_local())
+    desde, hasta = semana_rango(sid)
+    if meta is None:
+        cursor.execute("SELECT meta FROM compromisos WHERE user_id = ? AND semana = ?", (ctx.author.id, sid))
+        c = cursor.fetchone()
+        ganados = pa_ganados_en(ctx.author.id, desde, hasta)
+        if not c:
+            await ctx.reply(
+                f"Aún no tienes compromiso esta semana. Llevas **{ganados} PA**.\n"
+                f"Usa `!compromiso <PA>` y si lo cumples ganas **+{pa_valor('compromiso')} PA** extra el lunes.",
+                mention_author=False,
+            )
+            return
+        meta_c = int(c["meta"])
+        await ctx.reply(
+            f"🎯 Compromiso: **{meta_c} PA** · llevas **{ganados}**\n{barra_progreso(ganados, meta_c, largo=12)}",
+            mention_author=False,
+        )
+        return
+    if meta < 10:
+        await ctx.reply("El compromiso mínimo es de 10 PA.", mention_author=False)
+        return
+    cursor.execute(
+        "INSERT OR REPLACE INTO compromisos (user_id, semana, meta) VALUES (?, ?, ?)", (ctx.author.id, sid, meta)
+    )
+    db.commit()
+    await ctx.reply(
+        f"🎯 Te comprometiste a ganar **{meta} PA** esta semana. Si lo cumples, el lunes recibes **+{pa_valor('compromiso')} PA**.",
+        mention_author=False,
+    )
+
+
+@bot.command(name="cerrarsemana")
+@commands.has_permissions(administrator=True)
+async def cerrarsemana(ctx):
+    """Admin: fuerza el cierre de la semana pasada (normalmente es automático)."""
+    n = await cerrar_semana(semana_id(today_local() - timedelta(days=7)))
+    await ctx.reply(f"✅ Semana pasada cerrada · {n} miembros con bono.", mention_author=False)
 
 
 async def obtener_mensaje_fijo(channel: discord.TextChannel, tipo: str):
@@ -3558,6 +3773,7 @@ async def ranking_automatico():
     await actualizar_panel_stock()
     await actualizar_panel_cumpleanos()
     await anunciar_cumpleanos_del_dia()
+    await tareas_puntos_periodicas()
     await actualizar_panel_labores()
     try:
         key = f"backup_done_{local_date_str()}"
@@ -6636,6 +6852,7 @@ async def on_ready():
 
     await publicar_boton_shulker()
     await publicar_boton_end_aportada()
+    await actualizar_ranking_puntos()
     await actualizar_panel_reportes()
     await publicar_panel_estadisticas()
     await actualizar_todos_los_ranking()
