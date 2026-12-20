@@ -2437,6 +2437,25 @@ class AnuncioConfirmarView(discord.ui.View):
         await interaction.response.edit_message(content="Cancelado. No se publicó nada.", embeds=[], view=None)
 
 
+@bot.command(name="actualizaranuncio")
+@commands.has_permissions(administrator=True)
+async def actualizaranuncio(ctx, mensaje_id: int):
+    """Edita un anuncio ya publicado en #importante (sin borrarlo ni volver a mencionar a nadie)."""
+    canal = ctx.guild.get_channel(IMPORTANTE_CHANNEL_ID)
+    try:
+        msg = await canal.fetch_message(mensaje_id)
+    except (discord.NotFound, discord.HTTPException, AttributeError):
+        await ctx.reply("❌ No encontré ese mensaje en #importante. Copia su ID (clic derecho → Copiar ID del mensaje).", mention_author=False)
+        return
+    if msg.author.id != bot.user.id:
+        await ctx.reply("❌ Ese mensaje no es del bot.", mention_author=False)
+        return
+    await msg.edit(embeds=construir_embeds_anuncio(ctx.guild), view=AnuncioView(ctx.guild))
+    cursor.execute("INSERT OR REPLACE INTO mensajes_fijos (tipo, message_id) VALUES (?, ?)", ("anuncio_nueva_etapa", msg.id))
+    db.commit()
+    await ctx.reply(f"✅ Anuncio actualizado: {msg.jump_url}", mention_author=False)
+
+
 @bot.command(name="anunciarnuevaetapa")
 @commands.has_permissions(administrator=True)
 async def anunciarnuevaetapa(ctx):
