@@ -2408,12 +2408,17 @@ class AnuncioConfirmarView(discord.ui.View):
             await interaction.response.send_message("❌ No encontré el canal de importante.", ephemeral=True)
             return
         self.stop()
+        # Reemplaza el anuncio anterior (si lo hay) para que nunca queden dos.
+        await eliminar_mensaje_fijo_si_existe(canal, "anuncio_nueva_etapa")
         msg = await canal.send(
             content="@everyone" if mencionar else None,
             embeds=construir_embeds_anuncio(interaction.guild),
             view=AnuncioView(interaction.guild),
             allowed_mentions=discord.AllowedMentions(everyone=mencionar),
         )
+        # Registrarlo como mensaje fijo también lo protege de !limpiarservidor.
+        cursor.execute("INSERT OR REPLACE INTO mensajes_fijos (tipo, message_id) VALUES (?, ?)", ("anuncio_nueva_etapa", msg.id))
+        db.commit()
         await interaction.response.edit_message(content=f"✅ Anuncio publicado: {msg.jump_url}", embeds=[], view=None)
 
     @discord.ui.button(label="Publicar con @everyone", style=discord.ButtonStyle.success, emoji="📢")
