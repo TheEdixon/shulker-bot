@@ -94,6 +94,7 @@ PA_DEFAULTS = {
     "mediano": 30,
     "grande": 60,
     "evento": 50,
+    "padrino": 50,          # bono al padrino cuando su ahijado entra a ECR
     "compromiso": 10,       # bono por cumplir el compromiso semanal
     "racha_pct": 10,        # +10% por cada semana seguida aportando…
     "racha_max_pct": 50,    # …hasta +50%
@@ -290,6 +291,7 @@ class ShulkerBot(commands.Bot):
         self.add_view(ReporteLaborPanelView())
         self.add_dynamic_items(ReporteAccion)
         self.add_view(AnuncioView())
+        self.add_dynamic_items(PadrinoAccion)
         self.add_view(EncuestaDecisionView())
         print("✅ Vistas persistentes registradas en setup_hook")
 
@@ -1467,8 +1469,8 @@ async def actualizar_rango(member: discord.Member, anunciar: bool = True) -> tup
         emoji, nombre = objetivo[1], objetivo[2]
         try:
             await member.send(
-                f"{emoji} **¡Subiste a {nombre}!** Llevas **{pa:,} PA** en ENDCORE TEAM. "
-                "Gracias por empujar la isla, sigue así. ⚡"
+                f"{emoji} **¡Subiste a {nombre}!** Llevas **{pa:,} PA** en ENDCORE TEAM.\n"
+                f"🎁 Desbloqueaste: {BENEFICIOS[objetivo[0]]}\nGracias por empujar la isla, sigue así. ⚡"
             )
         except discord.HTTPException:
             pass
@@ -1625,7 +1627,7 @@ def construir_embed_perfil(user: discord.abc.User) -> discord.Embed:
         tramo = sig[3] - rango[3]
         e.add_field(
             name=f"Próximo: {sig[1]} {sig[2]}",
-            value=f"{barra_progreso(avance, tramo, largo=12)} faltan `{falta:,}` PA",
+            value=f"{barra_progreso(avance, tramo, largo=12)} faltan `{falta:,}` PA\n🎁 {BENEFICIOS[sig[0]]}",
             inline=False,
         )
     else:
@@ -1635,6 +1637,10 @@ def construir_embed_perfil(user: discord.abc.User) -> discord.Embed:
         value="\n".join(f"{LABORES[k][0]} {LABORES[k][1]}" for k in labores) or "*Aún no eliges · ve a 🎯 elige tu labor*",
         inline=False,
     )
+    cursor.execute("SELECT padrino_nombre FROM padrinos WHERE ahijado_id = ? AND status IN ('aprobado', 'ecr') ORDER BY id DESC", (user.id,))
+    pad = cursor.fetchone()
+    if pad:
+        e.add_field(name="🤝 Padrino", value=pad["padrino_nombre"], inline=True)
     cursor.execute(
         "SELECT cantidad, fuente, motivo, created_at FROM puntos WHERE user_id = ? ORDER BY id DESC LIMIT 3",
         (user.id,),
@@ -1920,11 +1926,13 @@ class ReporteAccion(discord.ui.DynamicItem[discord.ui.Button], template=r"rl:(?P
         return cls(int(match["rid"]), match["acc"])
 
     async def callback(self, interaction: discord.Interaction):
-        if not isinstance(interaction.user, discord.Member) or not is_staff_member(interaction.user):
-            await interaction.response.send_message("🔒 Solo el staff puede revisar reportes.", ephemeral=True)
-            return
         cursor.execute("SELECT * FROM reportes_labor WHERE id = ?", (self.rid,))
         row = cursor.fetchone()
+        u = interaction.user
+        es_staff = isinstance(u, discord.Member) and is_staff_member(u)
+        if not es_staff and not (row and es_lider(u.id, row["labor"]) and row["user_id"] != u.id):
+            await interaction.response.send_message("🔒 Solo el staff o el líder de esta labor pueden revisarlo.", ephemeral=True)
+            return
         if not row or row["status"] != "pending":
             await interaction.response.send_message("ℹ️ Este reporte ya fue revisado.", ephemeral=True)
             return
@@ -2218,6 +2226,7 @@ async def tareas_puntos_periodicas():
     """Cada hora: cierra la semana pasada (una sola vez) y refresca el top de puntos."""
     await cerrar_semana(semana_id(today_local() - timedelta(days=7)))
     await actualizar_ranking_puntos()
+    await recordar_ahijados()
 
 
 @bot.command(name="compromiso")
@@ -2309,7 +2318,7 @@ def construir_embeds_anuncio(guild: discord.Guild) -> list[discord.Embed]:
     )
     como.add_field(
         name="🏅 3 · Sube de rango",
-        value=" · ".join(f"{r[1]} {r[2]} `{r[3]:,}`" for r in RANGOS) + "\n*Tus PA nunca bajan. Cada rango tiene su color en el servidor.*",
+        value=" · ".join(f"{r[1]} {r[2]} `{r[3]:,}`" for r in RANGOS) + "\n*Tus PA nunca bajan. Cada rango desbloquea beneficios: toca 🎁 abajo.*",
         inline=False,
     )
     como.add_field(
@@ -2358,6 +2367,16 @@ class AnuncioView(discord.ui.View):
             f"🎉 Organizar un evento: `{pa_valor('evento')}`\n"
             f"🎟️ Pases: {tops} · participación `{pa_valor('pase_participacion')}`\n"
             f"🔥 Racha: +{pa_valor('racha_pct')}% por semana (máx. +{pa_valor('racha_max_pct')}%) · 🎯 Compromiso cumplido: +{pa_valor('compromiso')}",
+            ephemeral=True,
+        )
+
+    @discord.ui.button(label="Beneficios por rango", emoji="🎁", style=discord.ButtonStyle.success, custom_id="anuncio_beneficios_v1", row=0)
+    async def beneficios_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_message(
+            "🎁 **Beneficios por rango** (cada rango incluye los anteriores)\n\n"
+            + "\n".join(f"{r[1]} **{r[2]}** · `{r[3]:,}` PA\n　{BENEFICIOS[r[0]]}" for r in RANGOS)
+            + "\n\n🤝 **Padrinos:** desde ⚒️ Veterano puedes invitar a alguien de confianza con `!apadrinar @persona motivo`. "
+            "El staff lo aprueba, entra como invitado y, si aporta, pasa a ECR y tú ganas PA. Si causa problemas, pierdes el derecho a apadrinar por un tiempo.",
             ephemeral=True,
         )
 
@@ -2423,6 +2442,438 @@ async def anunciarnuevaetapa(ctx):
         view=AnuncioConfirmarView(ctx.author.id),
         mention_author=False,
     )
+
+
+# ===============================
+# BENEFICIOS POR RANGO
+# ===============================
+cursor.execute("""
+CREATE TABLE IF NOT EXISTS padrinos (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    padrino_id INTEGER NOT NULL,
+    padrino_nombre TEXT,
+    ahijado_id INTEGER NOT NULL,
+    ahijado_nombre TEXT,
+    motivo TEXT,
+    status TEXT NOT NULL DEFAULT 'pending',
+    review_message_id INTEGER,
+    created_at TEXT NOT NULL,
+    decided_at TEXT,
+    recordado INTEGER NOT NULL DEFAULT 0
+)
+""")
+cursor.execute("""
+CREATE TABLE IF NOT EXISTS lideres_labor (
+    user_id INTEGER NOT NULL,
+    labor TEXT NOT NULL,
+    PRIMARY KEY (user_id, labor)
+)
+""")
+db.commit()
+
+NIVEL_RANGO = {r[0]: i for i, r in enumerate(RANGOS)}
+BENEFICIOS = {
+    "recluta": "Elegir labores y ganar PA",
+    "miembro": "Color de rango y subir imágenes y links en el chat general",
+    "veterano": "🍺 Taberna privada · crear encuestas (`!encuesta`) · apadrinar a 1 persona",
+    "elite": "🗳️ Votaciones del team · salas de voz propias · apadrinar hasta 3",
+    "leyenda": "Rol personalizado (`!mirol`) · líder de labor · apadrinar sin límite",
+}
+CUPO_PADRINO = {"veterano": 1, "elite": 3, "leyenda": 999}
+DIAS_PRUEBA_AHIJADO = 28
+DIAS_BLOQUEO_PADRINO = 30
+PREFIJO_SALA = "🔊 Sala de "
+PALABRAS_PROHIBIDAS_ROL = ("admin", "staff", "owner", "ceo", "mod", "everyone", "here", "discord.gg", "http")
+
+
+def nivel_de(member: discord.Member) -> int:
+    """Nivel de rango del miembro (0 = Recluta … 4 = Leyenda). El staff cuenta como máximo."""
+    if is_staff_member(member):
+        return len(RANGOS) - 1
+    ids = {rol_rango_id(r[0]): i for i, r in enumerate(RANGOS)}
+    return max((ids[r.id] for r in member.roles if r.id in ids), default=-1)
+
+
+def tiene_rango(member: discord.Member, key: str) -> bool:
+    return nivel_de(member) >= NIVEL_RANGO[key]
+
+
+def roles_desde(guild: discord.Guild, key: str) -> list[discord.Role]:
+    return [r for r in (guild.get_role(rol_rango_id(k[0])) for k in RANGOS[NIVEL_RANGO[key]:]) if r]
+
+
+def _rango_minimo(key: str):
+    async def predicate(ctx):
+        if not isinstance(ctx.author, discord.Member) or not tiene_rango(ctx.author, key):
+            r = RANGOS[NIVEL_RANGO[key]]
+            await ctx.reply(f"🔒 Esto se desbloquea con el rango **{r[1]} {r[2]}** (`{r[3]:,}` PA).", mention_author=False)
+            return False
+        return True
+    return commands.check(predicate)
+
+
+async def canal_por_rango(guild: discord.Guild, clave: str, nombre: str, hint: str, min_key: str | None,
+                          voz: bool = False) -> discord.abc.GuildChannel | None:
+    """Canal privado: lo ven los rangos >= min_key (o solo el staff si min_key es None)."""
+    cid = int(get_progress_value(f"canal_{clave}", "0") or 0)
+    ch = guild.get_channel(cid) if cid else None
+    if ch:
+        return ch
+    cat = next((c for c in guild.categories if hint in c.name.lower()), None)
+    ocultar = discord.PermissionOverwrite(view_channel=False)
+    overwrites = {guild.default_role: ocultar, guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, connect=True, manage_channels=True, move_members=True)}
+    for rid in (ROLE_ECR_ID, ROLE_INVITADO_ID):
+        role = guild.get_role(rid)
+        if role:
+            overwrites[role] = ocultar
+    permitir = discord.PermissionOverwrite(view_channel=True, send_messages=True, connect=True, speak=True)
+    staff = guild.get_role(ROLE_STAFF_ID)
+    if staff:
+        overwrites[staff] = permitir
+    if min_key:
+        for role in roles_desde(guild, min_key):
+            overwrites[role] = permitir
+    try:
+        crear = guild.create_voice_channel if voz else guild.create_text_channel
+        ch = await crear(nombre, category=cat, overwrites=overwrites, reason="Beneficios por rango ECR")
+    except discord.HTTPException as ex:
+        print(f"❌ No pude crear {nombre}: {ex}")
+        return None
+    set_progress_value(f"canal_{clave}", str(ch.id))
+    db.commit()
+    return ch
+
+
+@bot.command(name="prepararbeneficios")
+@commands.has_permissions(administrator=True)
+async def prepararbeneficios(ctx):
+    """Crea los canales de beneficios y da los permisos por rango. Se puede repetir sin duplicar."""
+    g = ctx.guild
+    if not all(g.get_role(rol_rango_id(r[0])) for r in RANGOS):
+        await ctx.reply("❌ Primero ejecuta `!crearroles`.", mention_author=False)
+        return
+    hechos = []
+    for clave, nombre, hint, min_key, voz in (
+        ("taberna", "🍺・taberna", "community", "veterano", False),
+        ("votaciones", "🗳️・votaciones", "community", "elite", False),
+        ("crear_sala", "➕・crear-sala", "voice", "elite", True),
+        ("padrinos", "🤝・padrinos", "staff", None, False),
+    ):
+        ch = await canal_por_rango(g, clave, nombre, hint, min_key, voz)
+        hechos.append(f"{'✅' if ch else '❌'} {nombre}")
+    general = next((c for c in g.text_channels if "chat-general" in c.name), None)
+    if general:
+        try:
+            for role in roles_desde(g, "miembro"):
+                await general.set_permissions(role, attach_files=True, embed_links=True, reason="Beneficio de rango Miembro")
+            hechos.append(f"✅ {general.mention}: imágenes y links para 🪨 Miembro o más")
+        except discord.HTTPException as ex:
+            hechos.append(f"❌ chat-general: {ex}")
+    await ctx.reply("🎁 **Beneficios listos**\n" + "\n".join(hechos), mention_author=False)
+
+
+# —— Encuestas (Veterano+) ——
+@bot.command(name="encuesta")
+@_rango_minimo("veterano")
+async def encuesta(ctx, *, texto: str):
+    """!encuesta ¿Qué construimos primero? | Granja | Puerto | Castillo"""
+    partes = [p.strip() for p in texto.split("|") if p.strip()]
+    if len(partes) < 3 or len(partes) > 11:
+        await ctx.reply("Uso: `!encuesta Pregunta | opción 1 | opción 2` (de 2 a 10 opciones).", mention_author=False)
+        return
+    poll = discord.Poll(question=partes[0][:300], duration=timedelta(hours=24))
+    for op in partes[1:]:
+        poll.add_answer(text=op[:55])
+    await ctx.send(poll=poll)
+    try:
+        await ctx.message.delete()
+    except discord.HTTPException:
+        pass
+
+
+# —— Salas de voz temporales (Élite+) ——
+@bot.listen("on_voice_state_update")
+async def salas_temporales(member: discord.Member, before: discord.VoiceState, after: discord.VoiceState):
+    hub_id = int(get_progress_value("canal_crear_sala", "0") or 0)
+    if after.channel and after.channel.id == hub_id:
+        try:
+            cat = after.channel.category
+            overwrites = dict(cat.overwrites) if cat else {}
+            overwrites[member] = discord.PermissionOverwrite(manage_channels=True, connect=True)
+            sala = await member.guild.create_voice_channel(
+                f"{PREFIJO_SALA}{member.display_name}"[:90], category=cat, overwrites=overwrites,
+                reason="Sala temporal de rango Élite",
+            )
+            await member.move_to(sala)
+        except discord.HTTPException as ex:
+            print(f"⚠️ No pude crear la sala de {member}: {ex}")
+    ch = before.channel
+    if ch and ch.id != hub_id and ch.name.startswith(PREFIJO_SALA) and not ch.members:
+        try:
+            await ch.delete(reason="Sala temporal vacía")
+        except discord.HTTPException:
+            pass
+
+
+# —— Rol personalizado (Leyenda) ——
+@bot.command(name="mirol")
+@_rango_minimo("leyenda")
+async def mirol(ctx, color: str, *, nombre: str):
+    """!mirol #ff8800 Señor del End"""
+    nombre = nombre.strip()[:30]
+    if any(p in nombre.lower() for p in PALABRAS_PROHIBIDAS_ROL):
+        await ctx.reply("❌ Ese nombre no está permitido.", mention_author=False)
+        return
+    try:
+        col = discord.Color(int(color.lstrip("#"), 16))
+    except ValueError:
+        await ctx.reply("❌ Color inválido. Usa formato `#ff8800`.", mention_author=False)
+        return
+    g = ctx.guild
+    role = g.get_role(int(get_progress_value(f"rol_personal_{ctx.author.id}", "0") or 0))
+    leyenda = g.get_role(rol_rango_id("leyenda"))
+    try:
+        if role:
+            await role.edit(name=nombre, color=col, reason="Rol personalizado Leyenda")
+        else:
+            role = await g.create_role(name=nombre, color=col, reason="Rol personalizado Leyenda")
+            set_progress_value(f"rol_personal_{ctx.author.id}", str(role.id))
+            db.commit()
+            if leyenda and leyenda.position + 1 < g.me.top_role.position:
+                await role.edit(position=leyenda.position + 1)
+        if role not in ctx.author.roles:
+            await ctx.author.add_roles(role, reason="Rol personalizado Leyenda")
+    except discord.HTTPException as ex:
+        await ctx.reply(f"❌ No pude crear tu rol: {ex}", mention_author=False)
+        return
+    await ctx.reply(f"👑 Tu rol **{role.name}** está listo.", mention_author=False)
+
+
+@bot.command(name="quitarmirol")
+@commands.check(_es_staff_ctx)
+async def quitarmirol(ctx, member: discord.Member):
+    role = ctx.guild.get_role(int(get_progress_value(f"rol_personal_{member.id}", "0") or 0))
+    if not role:
+        await ctx.reply("Ese miembro no tiene rol personalizado.", mention_author=False)
+        return
+    await role.delete(reason=f"Quitado por {ctx.author}")
+    set_progress_value(f"rol_personal_{member.id}", "0")
+    db.commit()
+    await ctx.reply(f"✅ Rol personalizado de {member.mention} eliminado.", mention_author=False)
+
+
+# —— Líderes de labor (Élite+) ——
+def es_lider(user_id: int, labor: str) -> bool:
+    cursor.execute("SELECT 1 FROM lideres_labor WHERE user_id = ? AND labor = ?", (user_id, labor))
+    return cursor.fetchone() is not None
+
+
+@bot.command(name="lider")
+@commands.has_permissions(administrator=True)
+async def lider(ctx, member: discord.Member, labor: str):
+    """!lider @user decoracion → puede aprobar reportes de esa labor (requiere Élite o más)."""
+    if labor not in LABORES_REPORTABLES:
+        await ctx.reply(f"Labor no válida. Opciones: {', '.join(LABORES_REPORTABLES)}", mention_author=False)
+        return
+    if not tiene_rango(member, "elite"):
+        await ctx.reply("🔒 Un líder de labor necesita rango 💎 Élite o más.", mention_author=False)
+        return
+    cursor.execute("INSERT OR IGNORE INTO lideres_labor (user_id, labor) VALUES (?, ?)", (member.id, labor))
+    db.commit()
+    review = ctx.guild.get_channel(END_APORTE_REVIEW_CHANNEL_ID)
+    if review:  # el líder necesita ver el canal donde llegan los reportes
+        await review.set_permissions(member, view_channel=True, read_message_history=True, reason="Líder de labor")
+    await ctx.reply(f"✅ {member.mention} es líder de **{LABORES[labor][0]} {LABORES[labor][1]}**.", mention_author=False)
+
+
+@bot.command(name="quitarlider")
+@commands.has_permissions(administrator=True)
+async def quitarlider(ctx, member: discord.Member, labor: str):
+    cursor.execute("DELETE FROM lideres_labor WHERE user_id = ? AND labor = ?", (member.id, labor))
+    db.commit()
+    cursor.execute("SELECT 1 FROM lideres_labor WHERE user_id = ?", (member.id,))
+    review = ctx.guild.get_channel(END_APORTE_REVIEW_CHANNEL_ID)
+    if review and not cursor.fetchone():
+        await review.set_permissions(member, overwrite=None, reason="Ya no es líder de labor")
+    await ctx.reply(f"✅ {member.mention} ya no es líder de `{labor}`.", mention_author=False)
+
+
+# —— Padrinos (Veterano+): invitar a alguien de confianza ——
+def padrino_bloqueado_hasta(user_id: int) -> str:
+    return get_progress_value(f"padrino_bloqueo_{user_id}", "")
+
+
+def ahijados_activos(user_id: int) -> int:
+    cursor.execute("SELECT COUNT(*) AS c FROM padrinos WHERE padrino_id = ? AND status IN ('pending', 'aprobado')", (user_id,))
+    return int(cursor.fetchone()["c"])
+
+
+def cupo_padrino(member: discord.Member) -> int:
+    nivel = nivel_de(member)
+    return max((v for k, v in CUPO_PADRINO.items() if nivel >= NIVEL_RANGO[k]), default=0)
+
+
+def construir_embed_padrino(row, estado: str) -> discord.Embed:
+    colores = {"pending": 0xF1C40F, "aprobado": 0x3498DB, "ecr": 0x2ECC71}
+    e = discord.Embed(title=f"🤝 Apadrinamiento #{row['id']}", color=colores.get(row["status"], 0xE74C3C))
+    e.add_field(name="Padrino", value=f"<@{row['padrino_id']}>", inline=True)
+    e.add_field(name="Ahijado", value=f"<@{row['ahijado_id']}>", inline=True)
+    e.add_field(name="Por qué es de confianza", value=(row["motivo"] or "—")[:1024], inline=False)
+    e.add_field(name="Estado", value=estado, inline=False)
+    e.set_footer(text="ENDCORE TEAM · el padrino responde por su ahijado")
+    return e
+
+
+def vista_padrino(pid: int, status: str) -> discord.ui.View:
+    v = discord.ui.View(timeout=None)
+    acciones = {"pending": ["aprobar", "rechazar"], "aprobado": ["ecr", "retirar", "problemas"]}.get(status, [])
+    for acc in acciones:
+        v.add_item(PadrinoAccion(pid, acc))
+    return v
+
+
+class PadrinoAccion(discord.ui.DynamicItem[discord.ui.Button], template=r"pd:(?P<pid>\d+):(?P<acc>[a-z]+)"):
+    ETIQUETAS = {
+        "aprobar": ("Aprobar como invitado", discord.ButtonStyle.success),
+        "rechazar": ("Rechazar", discord.ButtonStyle.danger),
+        "ecr": ("Hacer ECR", discord.ButtonStyle.success),
+        "retirar": ("Retirar", discord.ButtonStyle.secondary),
+        "problemas": ("Retirar por problemas", discord.ButtonStyle.danger),
+    }
+
+    def __init__(self, pid: int, acc: str):
+        label, style = self.ETIQUETAS[acc]
+        super().__init__(discord.ui.Button(label=label, style=style, custom_id=f"pd:{pid}:{acc}"))
+        self.pid, self.acc = pid, acc
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):
+        return cls(int(match["pid"]), match["acc"])
+
+    async def callback(self, interaction: discord.Interaction):
+        if not isinstance(interaction.user, discord.Member) or not is_staff_member(interaction.user):
+            await interaction.response.send_message("🔒 Solo el staff decide apadrinamientos.", ephemeral=True)
+            return
+        cursor.execute("SELECT * FROM padrinos WHERE id = ?", (self.pid,))
+        row = cursor.fetchone()
+        esperado = "pending" if self.acc in ("aprobar", "rechazar") else "aprobado"
+        if not row or row["status"] != esperado:
+            await interaction.response.send_message("ℹ️ Este apadrinamiento ya cambió de estado.", ephemeral=True)
+            return
+        g = interaction.guild
+        ahijado = g.get_member(row["ahijado_id"])
+        padrino = g.get_member(row["padrino_id"])
+        nuevo, estado, aviso_a, aviso_p = row["status"], "", None, None
+        try:
+            if self.acc == "aprobar":
+                inv = g.get_role(ROLE_INVITADO_ID)
+                if ahijado and inv and inv not in ahijado.roles:
+                    await ahijado.add_roles(inv, reason=f"Apadrinado por {row['padrino_nombre']}")
+                nuevo = "aprobado"
+                estado = f"🔵 En prueba como invitado · aprobado por {interaction.user.mention}"
+                aviso_a = (f"🤝 **Bienvenido a ENDCORE TEAM como invitado.** Te apadrina **{row['padrino_nombre']}**. "
+                           f"En unas {DIAS_PRUEBA_AHIJADO // 7} semanas el staff evaluará tu ingreso al team.")
+                aviso_p = f"✅ Tu apadrinamiento de **{row['ahijado_nombre']}** fue aprobado. Ahora respondes por él/ella."
+            elif self.acc == "rechazar":
+                nuevo, estado = "rechazado", f"❌ Rechazado por {interaction.user.mention}"
+                aviso_p = f"❌ Tu apadrinamiento de **{row['ahijado_nombre']}** no fue aprobado esta vez."
+            elif self.acc == "ecr":
+                ecr, inv = g.get_role(ROLE_ECR_ID), g.get_role(ROLE_INVITADO_ID)
+                if ahijado:
+                    if inv and inv in ahijado.roles:
+                        await ahijado.remove_roles(inv, reason="Pasa a ECR")
+                    if ecr:
+                        await ahijado.add_roles(ecr, reason=f"Ingreso aprobado (padrino {row['padrino_nombre']})")
+                    await actualizar_rango(ahijado, anunciar=False)
+                bono = pa_valor("padrino")
+                sumar_pa(row["padrino_id"], row["padrino_nombre"], bono, "padrino", ref=f"padrino#{row['id']}",
+                         motivo=f"ahijado {row['ahijado_nombre']} entró a ECR", actor_id=interaction.user.id)
+                nuevo, estado = "ecr", f"✅ Ya es ECR · padrino +{bono} PA · por {interaction.user.mention}"
+                aviso_a = "🎉 **¡Ya eres miembro ECR!** Elige tu labor en el panel de labores y empieza a sumar PA."
+                aviso_p = f"🎉 **{row['ahijado_nombre']}** entró a ECR. Ganaste **+{bono} PA** como padrino."
+            else:
+                nuevo = "retirado"
+                estado = f"⚪ Retirado por {interaction.user.mention}"
+                if self.acc == "problemas":
+                    hasta = (today_local() + timedelta(days=DIAS_BLOQUEO_PADRINO)).isoformat()
+                    set_progress_value(f"padrino_bloqueo_{row['padrino_id']}", hasta)
+                    estado += f" · padrino sin poder apadrinar hasta {hasta}"
+                    aviso_p = (f"⚠️ Se retiró el apadrinamiento de **{row['ahijado_nombre']}** por problemas. "
+                               f"No podrás apadrinar hasta el {hasta}.")
+        except discord.HTTPException as ex:
+            await interaction.response.send_message(f"❌ Discord rechazó el cambio de roles: {ex}", ephemeral=True)
+            return
+        cursor.execute("UPDATE padrinos SET status = ?, decided_at = ? WHERE id = ?", (nuevo, local_now().isoformat(), self.pid))
+        db.commit()
+        cursor.execute("SELECT * FROM padrinos WHERE id = ?", (self.pid,))
+        row = cursor.fetchone()
+        await interaction.response.edit_message(embed=construir_embed_padrino(row, estado), view=vista_padrino(self.pid, nuevo))
+        await log_staff_action(f"padrino_{self.acc}", self.pid, row["ahijado_id"], row["ahijado_nombre"],
+                               interaction.user.id, str(interaction.user), None, None)
+        for m, txt in ((ahijado, aviso_a), (padrino, aviso_p)):
+            if m and txt:
+                try:
+                    await m.send(txt)
+                except discord.HTTPException:
+                    pass
+        if self.acc == "ecr" and padrino:
+            await actualizar_rango(padrino)
+
+
+@bot.command(name="apadrinar")
+@_rango_minimo("veterano")
+async def apadrinar(ctx, persona: discord.Member, *, motivo: str):
+    """!apadrinar @persona es mi amigo de hace años y farmea mucho"""
+    if persona.bot or persona.id == ctx.author.id or any(r.id == ROLE_ECR_ID for r in persona.roles):
+        await ctx.reply("❌ Solo puedes apadrinar a alguien que todavía no es ECR.", mention_author=False)
+        return
+    hasta = padrino_bloqueado_hasta(ctx.author.id)
+    if hasta and hasta >= today_local().isoformat():
+        await ctx.reply(f"🔒 No puedes apadrinar hasta el {hasta}.", mention_author=False)
+        return
+    cupo = cupo_padrino(ctx.author)
+    if ahijados_activos(ctx.author.id) >= cupo:
+        await ctx.reply(f"🔒 Ya tienes {cupo} ahijado(s) en curso. Sube de rango para apadrinar a más.", mention_author=False)
+        return
+    canal = await canal_por_rango(ctx.guild, "padrinos", "🤝・padrinos", "staff", None)
+    if not canal:
+        await ctx.reply("❌ No encontré el canal de padrinos. Avisa al staff.", mention_author=False)
+        return
+    cursor.execute(
+        "INSERT INTO padrinos (padrino_id, padrino_nombre, ahijado_id, ahijado_nombre, motivo, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        (ctx.author.id, ctx.author.display_name, persona.id, persona.display_name, motivo[:500], local_now().isoformat()),
+    )
+    pid = cursor.lastrowid
+    db.commit()
+    cursor.execute("SELECT * FROM padrinos WHERE id = ?", (pid,))
+    row = cursor.fetchone()
+    staff = ctx.guild.get_role(ROLE_STAFF_ID)
+    msg = await canal.send(content=staff.mention if staff else None,
+                           embed=construir_embed_padrino(row, "🟡 Esperando decisión del staff"),
+                           view=vista_padrino(pid, "pending"))
+    cursor.execute("UPDATE padrinos SET review_message_id = ? WHERE id = ?", (msg.id, pid))
+    db.commit()
+    await ctx.reply(f"🤝 Solicitud enviada. El staff decidirá si **{persona.display_name}** entra como invitado.", mention_author=False)
+
+
+async def recordar_ahijados():
+    """Avisa al staff cuando un ahijado cumple su periodo de prueba."""
+    limite = (local_now() - timedelta(days=DIAS_PRUEBA_AHIJADO)).isoformat()
+    cursor.execute("SELECT * FROM padrinos WHERE status = 'aprobado' AND recordado = 0 AND decided_at <= ?", (limite,))
+    filas = cursor.fetchall()
+    if not filas or not bot.guilds:
+        return
+    canal = await canal_por_rango(bot.guilds[0], "padrinos", "🤝・padrinos", "staff", None)
+    if not canal:
+        return
+    for row in filas:
+        await canal.send(
+            f"📅 <@{row['ahijado_id']}> cumplió **{DIAS_PRUEBA_AHIJADO // 7} semanas** de prueba (padrino <@{row['padrino_id']}>). "
+            f"¿Pasa a ECR? Usa los botones del apadrinamiento #{row['id']}.",
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        cursor.execute("UPDATE padrinos SET recordado = 1 WHERE id = ?", (row["id"],))
+    db.commit()
 
 
 async def obtener_mensaje_fijo(channel: discord.TextChannel, tipo: str):
