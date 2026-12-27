@@ -246,6 +246,79 @@ class EndAportada(Base):
         self.assertEqual([c.args[0] for c in self.review.fetch_message.await_args_list], [900])
 
 
+class Correcciones(Base):
+    """Comandos del staff que quitan o mueven shulkers ya registradas."""
+
+    def setUp(self):
+        super().setUp()
+        for nombre in ("actualizar_todos_los_ranking", "actualizar_rankings_secundaria", "actualizar_panel_progreso",
+                       "actualizar_estado_evento", "otorgar_pa_end"):
+            self.parche(mock.patch.object(b, nombre, AsyncMock()))
+        self.hoy, self.antes = b.local_date_str(), "2026-01-15"
+        self.parche(mock.patch.object(b, "pa_desde", return_value="2026-01-01"))
+        for sufijo in ("", "_secundaria"):
+            b.set_progress_value(f"base_level{sufijo}", "1000")
+            b.set_progress_value(f"base_shulkers{sufijo}", "100")
+            b.set_progress_value(f"base_date{sufijo}", self.hoy)
+
+    def poner(self, fecha, total, tabla="shulker"):
+        b.cursor.execute(f"INSERT INTO {tabla} VALUES (100, 'P100', ?, ?)", (fecha, total))
+
+    async def quitar(self, cantidad, destino="principal", fecha=None):
+        ctx = MagicMock(reply=AsyncMock(), author=persona(1, staff=True))
+        await b.quitarshulker.callback(ctx, persona(), cantidad, destino, fecha)
+        return ctx.reply.await_args.args[0]
+
+    def nuevas(self, sufijo="", total=b.total_shulkers_all_time):
+        base = int(b.get_progress_value(f"base_shulkers{sufijo}"))
+        return b._calcular_progreso_isla(1000, base, total(), 0)["nuevos_sh"]
+
+    async def test_quitar_algo_anterior_a_la_calibracion_no_baja_el_nivel(self):
+        for destino, tabla, sufijo, total in (("principal", "shulker", "", b.total_shulkers_all_time),
+                                              ("secundaria", "shulker_secundaria", "_secundaria", b.total_secundaria_all_time)):
+            self.poner(self.antes, 100, tabla)
+            self.poner(self.hoy, 30, tabla)
+            await self.quitar(50, destino, self.antes)
+            self.assertEqual(self.nuevas(sufijo, total), 30)
+
+    async def test_quitar_algo_nuevo_si_baja_el_nivel(self):
+        self.poner(self.antes, 100)
+        self.poner(self.hoy, 30)
+        await self.quitar(10)
+        self.assertEqual(self.nuevas(), 20)
+
+    async def test_lo_siguiente_que_se_registre_siempre_suma(self):
+        self.poner(self.hoy, 100)  # registradas el mismo día, antes de calibrar
+        await self.quitar(40)
+        b.cursor.execute("UPDATE shulker SET total = total + 5")
+        self.assertEqual(self.nuevas(), 5)
+
+    async def test_quitar_corrige_los_pa_y_queda_anotado(self):
+        antes = uno("SELECT COUNT(*) FROM contabilidad_ledger")
+        self.poner(self.hoy, 100)
+        self.assertIn("stocksumar", await self.quitar(60))
+        b.otorgar_pa_end.assert_awaited_once()
+        self.assertEqual(uno("SELECT COUNT(*) FROM contabilidad_ledger"), antes + 1)
+        self.assertEqual(uno("SELECT actor_id FROM contabilidad_ledger ORDER BY id DESC LIMIT 1"), 1)
+
+    async def test_el_evento_no_toca_niveles_ni_pa(self):
+        self.poner(self.antes, 50, "shulker_evento")
+        self.assertNotIn("stocksumar", await self.quitar(20, "evento", self.antes))
+        b.otorgar_pa_end.assert_not_awaited()
+        self.assertEqual(b.get_progress_value("base_shulkers"), "100")
+
+    async def test_migrar_evento_solo_con_un_evento_activo(self):
+        self.poner(self.hoy, 30)
+        ctx = MagicMock(reply=AsyncMock())
+        await b.migrarevento.callback(ctx)
+        self.assertIn("❌", ctx.reply.await_args.args[0])
+        self.assertEqual(b.total_shulkers_all_time(), 30)
+        with mock.patch.object(b, "evento_usa_registro_shulker", return_value=True):
+            await b.migrarevento.callback(ctx)
+        self.assertEqual(b.total_shulkers_all_time(), 0)
+        self.assertEqual(uno("SELECT SUM(total) FROM shulker_evento"), 30)
+
+
 class Canal(Base):
     def mensaje(self, texto, autor, canal=b.END_APORTE_FORM_CHANNEL_ID):
         m = MagicMock(content=texto, author=autor, attachments=[])

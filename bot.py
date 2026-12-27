@@ -5,9 +5,12 @@ import json
 import sqlite3
 import discord
 import shutil
+import aiohttp
+import sanciones
 import tag_nick
 from zoneinfo import ZoneInfo
 from datetime import date, timedelta, datetime
+from urllib.parse import quote
 from discord.ext import commands, tasks
 
 # ===============================
@@ -289,6 +292,7 @@ class ShulkerBot(commands.Bot):
         self.add_view(BirthdayPanelView())
         self.add_view(LaboresPanelView())
         self.add_view(TagPanelView())
+        self.add_view(AntecedentesPanelView())
         self.add_view(ReporteLaborPanelView())
         self.add_dynamic_items(ReporteAccion)
         self.add_view(AnuncioView())
@@ -402,6 +406,22 @@ CREATE TABLE IF NOT EXISTS user_cooldowns (
     user_id INTEGER NOT NULL,
     expires_at TEXT NOT NULL,
     PRIMARY KEY (feature, user_id)
+)
+""")
+
+cursor.execute("""
+CREATE TABLE IF NOT EXISTS nicks (
+    user_id INTEGER PRIMARY KEY,
+    nick TEXT NOT NULL COLLATE NOCASE UNIQUE,
+    message_id INTEGER,
+    consultado INTEGER NOT NULL DEFAULT 0
+)
+""")
+
+cursor.execute("""
+CREATE TABLE IF NOT EXISTS anuncios (
+    origen_id INTEGER PRIMARY KEY,
+    anuncio_id INTEGER NOT NULL
 )
 """)
 
@@ -895,51 +915,52 @@ def parse_cantidad_stock(cantidad: int, unidad: str | None = None) -> int:
     return int(cantidad)
 
 
+def construir_embed_stock() -> discord.Embed:
+    def cantidad(shulkers: int) -> str:
+        pv, resto = shulkers_a_pv_y_shulkers(shulkers)
+        return f"**{shulkers:,}** shulkers\n`{pv}` PVs + `{resto}`"
+
+    sp, ss = get_stock_shulkers("principal"), get_stock_shulkers("secundaria")
+    e = discord.Embed(title="📦 Stock de End", description="End disponible en el almacén del team.", color=0x9B59B6)
+    e.add_field(name="🏝️ Isla Principal", value=cantidad(sp), inline=True)
+    e.add_field(name="🌿 Isla Secundaria", value=cantidad(ss), inline=True)
+    e.add_field(name="📊 Total", value=cantidad(sp + ss), inline=False)
+    e.add_field(
+        name="🛠️ Comandos",
+        value="`!stocksumar` suma · `!stockquitar` resta · `!stockset` fija la cantidad\n*Ej: `!stocksumar principal 20 pv`*",
+        inline=False,
+    )
+    e.set_footer(text=f"ENDCORE TEAM · {footer_hora_local()}")
+    return e
+
+
 async def actualizar_panel_stock():
     try:
-        if not STOCK_CHANNEL_ID:
-            return
         channel = bot.get_channel(STOCK_CHANNEL_ID)
         if not channel:
             print("⚠️ No se encontró STOCK_CHANNEL_ID")
             return
-
-        sp = get_stock_shulkers("principal")
-        ss = get_stock_shulkers("secundaria")
-        total = sp + ss
-        tpv, trest = shulkers_a_pv_y_shulkers(total)
-
-        embed = discord.Embed(
-            title="📦 STOCK DE END — ALMACÉN",
-            description=(
-                "Contabilidad de End disponible en almacén del team.\n"
-                "Al registrar shulkers **puestas** el miembro elige si salieron del almacén o eran propias."
-            ),
-            color=discord.Color.dark_blue(),
-            timestamp=utc_now()
-        )
-        embed.add_field(
-            name="🏝️ Isla Principal",
-            value=format_stock_line("Stock", sp).replace("**Stock:** ", ""),
-            inline=False
-        )
-        embed.add_field(
-            name="🌿 Isla Secundaria",
-            value=format_stock_line("Stock", ss).replace("**Stock:** ", ""),
-            inline=False
-        )
-        embed.add_field(
-            name="Σ Total almacén",
-            value=f"`{total:,}` shulkers (`{tpv}` PVs + `{trest}`)",
-            inline=False
-        )
-        embed.set_footer(text=f"Staff: !stocksumar | !stockquitar | !stockset | {footer_hora_local()}")
-
         msg = await obtener_mensaje_fijo(channel, "panel_stock_end")
-        await msg.edit(content=None, embed=embed)
+        await msg.edit(content=None, embed=construir_embed_stock())
         print("✅ Panel de stock actualizado")
     except Exception as e:
         print(f"❌ Error en actualizar_panel_stock: {e}")
+
+
+async def quitar_paneles_stock_viejos():
+    """Borra del canal de stock los paneles del bot que ya no se actualizan y deja solo el registrado."""
+    canal = bot.get_channel(STOCK_CHANNEL_ID)
+    cursor.execute("SELECT message_id FROM mensajes_fijos WHERE tipo = 'panel_stock_end'")
+    actual = cursor.fetchone()
+    if not canal or not actual:
+        return
+    try:
+        async for msg in canal.history(limit=200):
+            es_panel = msg.content == "Cargando..." or any("stock" in (e.title or "").lower() for e in msg.embeds)
+            if msg.author == bot.user and msg.id != actual["message_id"] and es_panel:
+                await msg.delete()
+    except Exception as e:
+        print(f"⚠️ No pude quitar los paneles viejos de stock: {e}")
 
 
 # ===============================
@@ -1575,7 +1596,8 @@ class LaboresPanelView(discord.ui.View):
         ],
     )
     async def elegir(self, interaction: discord.Interaction, select: discord.ui.Select):
-        await aplicar_labores(interaction, select.values)
+        if not await falta_nick(interaction):
+            await aplicar_labores(interaction, select.values)
 
     @discord.ui.button(label="Mis labores y PA", style=discord.ButtonStyle.secondary, emoji="👤", custom_id="labores_mias_v1")
     async def mias(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -2004,6 +2026,8 @@ class ReporteLaborPanelView(discord.ui.View):
 
     @discord.ui.button(label="Reportar labor", style=discord.ButtonStyle.primary, emoji="📸", custom_id="reporte_labor_btn_v1")
     async def reportar(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if await falta_nick(interaction):
+            return
         mias = [k for k in get_labores(interaction.user.id) if k in LABORES_REPORTABLES]
         if not mias:
             await interaction.response.send_message(
@@ -2265,13 +2289,53 @@ async def cerrarsemana(ctx):
 # ===============================
 # TAG DEL TEAM (ECRxNick)
 # ===============================
-PERMISOS_PANEL_TAG = {
+PERMISOS_PANEL = {
     "manage_roles": "Gestionar permisos",
     "manage_messages": "Gestionar mensajes",
     "pin_messages": "Fijar mensajes",
     "embed_links": "Insertar enlaces",
     "attach_files": "Adjuntar archivos",
 }
+
+
+async def canal_listo_para_panel(ctx, palabra: str) -> bool:
+    """True si se escribió en el canal correcto y al bot no le falta ningún permiso; si no, avisa."""
+    canal = ctx.channel
+    if not isinstance(canal, discord.TextChannel) or palabra not in canal.name:
+        # Estos comandos cierran el canal donde se usan: así no se bloquea otro por error.
+        await ctx.reply(f"❌ Escribe este comando dentro del canal que tenga «{palabra}» en el nombre.", mention_author=False)
+        return False
+    permisos = canal.permissions_for(ctx.guild.me)
+    faltan = [nombre for clave, nombre in PERMISOS_PANEL.items() if not getattr(permisos, clave)]
+    if faltan:
+        await ctx.reply(f"❌ Al bot le falta en este canal: **{', '.join(faltan)}**.", mention_author=False)
+    return not faltan
+
+
+async def dejar_solo_lectura(canal: discord.TextChannel):
+    """Nadie escribe en el canal salvo el bot (los administradores siempre pueden)."""
+    yo = canal.guild.me
+    overwrites = dict(canal.overwrites)
+    for quien in {canal.guild.default_role, *canal.overwrites}:
+        if quien == yo or (isinstance(quien, discord.Role) and quien.is_bot_managed()):
+            continue
+        overwrites[quien] = canal.overwrites_for(quien)
+        overwrites[quien].update(
+            send_messages=False, add_reactions=False, send_messages_in_threads=False,
+            create_public_threads=False, create_private_threads=False,
+        )
+    overwrites[yo] = canal.overwrites_for(yo)
+    overwrites[yo].update(view_channel=True, read_message_history=True, send_messages=True, embed_links=True, attach_files=True)
+    await canal.edit(overwrites=overwrites, reason="Panel del bot: solo lectura")
+
+
+async def fijar_panel(msg: discord.Message, canal: discord.TextChannel):
+    if msg.pinned:
+        return
+    await msg.pin(reason="Panel del bot")
+    async for aviso in canal.history(limit=5):  # quita el "fijó un mensaje" que deja Discord
+        if aviso.type is discord.MessageType.pins_add and aviso.author == bot.user:
+            await aviso.delete()
 
 
 def archivo_tag(nick: str, colores: list[str], negrita: bool) -> discord.File:
@@ -2399,11 +2463,7 @@ async def publicar_panel_tag(canal: discord.TextChannel):
         content=None, embed=embed, view=TagPanelView(),
         attachments=[archivo_tag("TuNick", tag_nick.colores_team("TuNick"), True)],
     )
-    if not msg.pinned:
-        await msg.pin(reason="Panel del tag del team")
-        async for aviso in canal.history(limit=5):  # quita el "fijó un mensaje" que deja Discord
-            if aviso.type is discord.MessageType.pins_add and aviso.author == bot.user:
-                await aviso.delete()
+    await fijar_panel(msg, canal)
 
 
 async def actualizar_panel_tag():
@@ -2421,28 +2481,10 @@ async def actualizar_panel_tag():
 @commands.has_permissions(administrator=True)
 async def paneltag(ctx):
     """Escríbelo en #tag-del-team: bloquea ese canal, publica el panel del tag y lo fija."""
-    canal, yo = ctx.channel, ctx.guild.me
-    if not isinstance(canal, discord.TextChannel) or "tag" not in canal.name:
-        # El comando cierra el canal donde se usa: así no se bloquea otro por error.
-        await ctx.reply("❌ Escribe este comando dentro del canal del tag (`tag-del-team`).", mention_author=False)
+    canal = ctx.channel
+    if not await canal_listo_para_panel(ctx, "tag"):
         return
-    permisos = canal.permissions_for(yo)
-    faltan = [nombre for clave, nombre in PERMISOS_PANEL_TAG.items() if not getattr(permisos, clave)]
-    if faltan:
-        await ctx.reply(f"❌ Al bot le falta en este canal: **{', '.join(faltan)}**.", mention_author=False)
-        return
-    overwrites = dict(canal.overwrites)
-    for quien in {ctx.guild.default_role, *canal.overwrites}:
-        if quien == yo or (isinstance(quien, discord.Role) and quien.is_bot_managed()):
-            continue
-        overwrites[quien] = canal.overwrites_for(quien)
-        overwrites[quien].update(
-            send_messages=False, add_reactions=False, send_messages_in_threads=False,
-            create_public_threads=False, create_private_threads=False,
-        )
-    overwrites[yo] = canal.overwrites_for(yo)
-    overwrites[yo].update(view_channel=True, read_message_history=True, send_messages=True, embed_links=True, attach_files=True)
-    await canal.edit(overwrites=overwrites, reason="Panel del tag del team: solo lectura")
+    await dejar_solo_lectura(canal)
     set_progress_value("canal_tag_team", str(canal.id))
     await publicar_panel_tag(canal)
     await ctx.message.delete()
@@ -3076,23 +3118,23 @@ async def recordar_ahijados():
     db.commit()
 
 
+# on_ready y la tarea de cada hora actualizan los paneles a la vez: sin turno, cada una publicaba el suyo.
+_turno_mensajes_fijos = asyncio.Lock()
+
+
 async def obtener_mensaje_fijo(channel: discord.TextChannel, tipo: str):
-    cursor.execute("SELECT message_id FROM mensajes_fijos WHERE tipo = ?", (tipo,))
-    row = cursor.fetchone()
-
-    if row:
-        try:
-            return await channel.fetch_message(row["message_id"])
-        except Exception as e:
-            print(f"⚠️ No se pudo recuperar mensaje fijo {tipo}: {e}")
-
-    msg = await channel.send("Cargando...")
-    cursor.execute(
-        "INSERT OR REPLACE INTO mensajes_fijos (tipo, message_id) VALUES (?, ?)",
-        (tipo, msg.id)
-    )
-    db.commit()
-    return msg
+    async with _turno_mensajes_fijos:
+        cursor.execute("SELECT message_id FROM mensajes_fijos WHERE tipo = ?", (tipo,))
+        row = cursor.fetchone()
+        if row:
+            try:
+                return await channel.fetch_message(row["message_id"])
+            except discord.NotFound:  # solo si lo borraron; un fallo de red no debe publicar otro panel
+                print(f"⚠️ El mensaje fijo {tipo} ya no existe: publico otro")
+        msg = await channel.send("Cargando...")
+        cursor.execute("INSERT OR REPLACE INTO mensajes_fijos (tipo, message_id) VALUES (?, ?)", (tipo, msg.id))
+        db.commit()
+        return msg
 
 async def eliminar_mensaje_fijo_si_existe(channel: discord.TextChannel, tipo: str):
     cursor.execute("SELECT message_id FROM mensajes_fijos WHERE tipo = ?", (tipo,))
@@ -3111,48 +3153,49 @@ async def eliminar_mensaje_fijo_si_existe(channel: discord.TextChannel, tipo: st
 
 
 async def recrear_mensajes_fijos_ordenados(channel: discord.TextChannel, tipos: list[str]):
-    existentes = []
+    async with _turno_mensajes_fijos:
+        existentes = []
 
-    for tipo in tipos:
-        cursor.execute("SELECT message_id FROM mensajes_fijos WHERE tipo = ?", (tipo,))
-        row = cursor.fetchone()
-        msg = None
-        if row:
-            try:
-                msg = await channel.fetch_message(row["message_id"])
-            except Exception:
-                msg = None
-        existentes.append((tipo, msg))
+        for tipo in tipos:
+            cursor.execute("SELECT message_id FROM mensajes_fijos WHERE tipo = ?", (tipo,))
+            row = cursor.fetchone()
+            msg = None
+            if row:
+                try:
+                    msg = await channel.fetch_message(row["message_id"])
+                except discord.NotFound:
+                    msg = None
+            existentes.append((tipo, msg))
 
-    ids_existentes = [msg.id for _, msg in existentes if msg is not None]
-    orden_correcto = len(ids_existentes) == len(tipos) and ids_existentes == sorted(ids_existentes)
+        ids_existentes = [msg.id for _, msg in existentes if msg is not None]
+        orden_correcto = len(ids_existentes) == len(tipos) and ids_existentes == sorted(ids_existentes)
 
-    if orden_correcto:
-        return {tipo: msg for tipo, msg in existentes if msg is not None}
+        if orden_correcto:
+            return {tipo: msg for tipo, msg in existentes if msg is not None}
 
-    print(f"🔁 Reordenando mensajes fijos en {channel.name}: {', '.join(tipos)}")
+        print(f"🔁 Reordenando mensajes fijos en {channel.name}: {', '.join(tipos)}")
 
-    for tipo, msg in existentes:
-        if msg is not None:
-            try:
-                await msg.delete()
-            except Exception:
-                pass
-        cursor.execute("DELETE FROM mensajes_fijos WHERE tipo = ?", (tipo,))
+        for tipo, msg in existentes:
+            if msg is not None:
+                try:
+                    await msg.delete()
+                except Exception:
+                    pass
+            cursor.execute("DELETE FROM mensajes_fijos WHERE tipo = ?", (tipo,))
 
-    db.commit()
+        db.commit()
 
-    nuevos = {}
-    for tipo in tipos:
-        nuevo = await channel.send("Cargando...")
-        cursor.execute(
-            "INSERT OR REPLACE INTO mensajes_fijos (tipo, message_id) VALUES (?, ?)",
-            (tipo, nuevo.id)
-        )
-        nuevos[tipo] = nuevo
+        nuevos = {}
+        for tipo in tipos:
+            nuevo = await channel.send("Cargando...")
+            cursor.execute(
+                "INSERT OR REPLACE INTO mensajes_fijos (tipo, message_id) VALUES (?, ?)",
+                (tipo, nuevo.id)
+            )
+            nuevos[tipo] = nuevo
 
-    db.commit()
-    return nuevos
+        db.commit()
+        return nuevos
 
 async def limpiar_mensajes_duplicados_por_titulo(
     channel: discord.TextChannel,
@@ -4359,18 +4402,26 @@ def construir_embed_panel_progreso() -> discord.Embed:
 
 async def publicar_boton_shulker():
     canal = bot.get_channel(FORM_CHANNEL_ID)
-    if canal:
+    if not canal:
+        return
+    try:
         msg = await obtener_mensaje_fijo(canal, "form_boton")
         await msg.edit(content=None, embed=construir_embed_panel_shulker(), view=ShulkerButton())
         print("✅ Botón fijo shulker actualizado")
+    except Exception as e:
+        print(f"❌ Error en publicar_boton_shulker: {e}")
 
 
 async def publicar_boton_end_aportada():
     canal = bot.get_channel(END_APORTE_FORM_CHANNEL_ID)
-    if canal:
+    if not canal:
+        return
+    try:
         msg = await obtener_mensaje_fijo(canal, "form_boton_end_aportada")
         await msg.edit(content=None, embed=construir_embed_panel_end(), view=EndAportadoButton())
         print("✅ Botón fijo END aportada actualizado")
+    except Exception as e:
+        print(f"❌ Error en publicar_boton_end_aportada: {e}")
 
 
 async def publicar_panel_estadisticas():
@@ -4455,6 +4506,7 @@ async def ranking_automatico():
     await tareas_puntos_periodicas()
     await actualizar_panel_labores()
     await actualizar_panel_tag()
+    await reintentar_antecedentes()
     try:
         key = f"backup_done_{local_date_str()}"
         if not get_progress_value(key, ""):
@@ -4734,7 +4786,8 @@ class ShulkerButton(discord.ui.View):
 
     @discord.ui.button(label="Registrar Shulker", style=discord.ButtonStyle.primary, emoji="📦", custom_id="registrar_shulker_btn_v2")
     async def registrar(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.send_modal(ShulkerModal())
+        if not await falta_nick(interaction):
+            await interaction.response.send_modal(ShulkerModal())
 
 
 class EndAportadoButton(discord.ui.View):
@@ -4743,7 +4796,8 @@ class EndAportadoButton(discord.ui.View):
 
     @discord.ui.button(label="Registrar End Aportada", style=discord.ButtonStyle.primary, emoji="🪨", custom_id="registrar_end_aportada_btn_v2")
     async def registrar(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.send_modal(EndAportadoModal())
+        if not await falta_nick(interaction):
+            await interaction.response.send_modal(EndAportadoModal())
 
 # ===============================
 # PANEL DE ESTADÍSTICAS PERSONALES
@@ -4847,6 +4901,312 @@ class StockAsignarView(discord.ui.View):
         await self._asignar(interaction, None)
 
 # ===============================
+# ANTECEDENTES (NICK DEL JUEGO + SANCIONES DE MINELATINO)
+# ===============================
+TIPOS_SANCION = {"Ban": "🔨 **Baneo**", "Mute": "🔇 **Silencio**", "Warn": "⚠️ **Advertencia**", "Kick": "👢 **Expulsión**"}
+MAX_SANCIONES = 15  # con motivos de 100 caracteres, la ficha cabe en un mensaje
+
+
+async def buscar_sanciones(nick: str) -> tuple[int, list[dict]]:
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15), raise_for_status=True) as web:
+        async with web.get(sanciones.URL, params={"q": nick}) as respuesta:
+            return sanciones.leer_sanciones(await respuesta.text(), nick)
+
+
+def construir_embed_antecedentes(user_id: int, nick: str, resultado: tuple[int, list[dict]] | None) -> discord.Embed:
+    if resultado is None:
+        color, texto = 0x95A5A6, "⏳ No pude consultar MineLatino. Lo intento otra vez en la próxima hora."
+    elif not resultado[0]:
+        color, texto = 0x2ECC71, "✅ **Sin sanciones** con este nick."
+    else:
+        total, lista = resultado
+        grave = any(x["activa"] and x["tipo"] in ("Ban", "Mute") for x in lista)
+        color = 0xE74C3C if grave else 0xF1C40F
+        texto = f"📋 **{total}** en total\n\n" + "\n".join(
+            f"{TIPOS_SANCION.get(x['tipo'], x['tipo'])} · {discord.utils.escape_markdown(cortar_nombre(x['motivo'], 100))} "
+            f"· {x['servidor']} · <t:{x['fecha']}:d>{' · 🔴 **Activa**' if x['activa'] else ''}"
+            for x in lista[:MAX_SANCIONES]
+        )
+        if total > MAX_SANCIONES:
+            texto += f"\n\n*Se ven las últimas {min(len(lista), MAX_SANCIONES)}. Toca el nombre para ver todas.*"
+    e = discord.Embed(title=f"🎮 {nick}", url=f"{sanciones.URL}?q={quote(nick)}", description=f"<@{user_id}>\n{texto}", color=color)
+    e.set_footer(text=f"ENDCORE TEAM · fuente: minelatino.net · {local_now().strftime('%d/%m/%Y')}")
+    return e
+
+
+async def publicar_antecedentes(user_id: int):
+    """Consulta las sanciones y publica la ficha del miembro, o edita la que ya tenía."""
+    canal = bot.get_channel(int(get_progress_value("canal_antecedentes", "0") or 0))
+    cursor.execute("SELECT nick FROM nicks WHERE user_id = ?", (user_id,))
+    row = cursor.fetchone()
+    if not canal or not row:
+        return
+    try:
+        resultado = await buscar_sanciones(row["nick"])
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
+        print(f"⚠️ No pude consultar las sanciones de {row['nick']}: {type(e).__name__}: {e}")
+        resultado = None
+    embed, msg = construir_embed_antecedentes(user_id, row["nick"], resultado), None
+    # Se lee después de la consulta: la revisión de cada hora pudo publicar la ficha mientras tanto.
+    cursor.execute("SELECT message_id FROM nicks WHERE user_id = ?", (user_id,))
+    message_id = cursor.fetchone()["message_id"]
+    if message_id:
+        try:
+            msg = await canal.fetch_message(message_id)
+            await msg.edit(embed=embed)
+        except discord.NotFound:
+            msg = None
+    if not msg:
+        msg = await canal.send(embed=embed)
+    cursor.execute(
+        "UPDATE nicks SET message_id = ?, consultado = ? WHERE user_id = ?", (msg.id, resultado is not None, user_id)
+    )
+    db.commit()
+
+
+async def reintentar_antecedentes():
+    """Publica las fichas que faltan (la página falló o se vació el canal), sin saturar la web."""
+    cursor.execute("SELECT user_id FROM nicks WHERE consultado = 0")
+    for row in cursor.fetchall():
+        try:
+            await publicar_antecedentes(row["user_id"])
+        except discord.HTTPException as e:
+            print(f"⚠️ No pude publicar los antecedentes de {row['user_id']}: {e}")
+        await asyncio.sleep(2)
+
+
+def tiene_nick(user_id: int) -> bool:
+    cursor.execute("SELECT 1 FROM nicks WHERE user_id = ?", (user_id,))
+    return cursor.fetchone() is not None
+
+
+async def falta_nick(interaction: discord.Interaction) -> bool:
+    """Si aún no dio su nick, abre ese formulario en lugar de lo que pidió y devuelve True."""
+    if not get_progress_value("canal_antecedentes") or tiene_nick(interaction.user.id):
+        return False
+    await interaction.response.send_modal(NickModal())
+    return True
+
+
+class NickModal(FormularioRegistro, title="Primero, tu nick de Minecraft"):
+    def __init__(self):
+        super().__init__()
+        self.nick = discord.ui.TextInput(min_length=3, max_length=20, placeholder="Ej: Steve_123")
+        self.add_item(discord.ui.Label(
+            text="Nombre de tu cuenta en MineLatino",
+            description="Obligatorio y solo una vez. No el de /nick: va sin ECRx.",
+            component=self.nick,
+        ))
+
+    async def on_submit(self, interaction: discord.Interaction):
+        nick, user_id = self.nick.value.strip(), interaction.user.id
+        if not sanciones.nick_valido(nick):
+            await aviso_breve(interaction, "❌ Escribe el nombre real de tu cuenta: sin ECRx, sin espacios y sin tildes.")
+            return
+        try:
+            cursor.execute("INSERT INTO nicks (user_id, nick) VALUES (?, ?)", (user_id, nick))
+            db.commit()
+        except sqlite3.IntegrityError:
+            quien = "Ya diste tu nick" if tiene_nick(user_id) else "Ese nick ya lo registró otra persona"
+            await aviso_breve(interaction, f"❌ {quien}. Si hay un error, avisa al staff para que lo corrija.")
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        await publicar_antecedentes(user_id)
+        aviso = await interaction.followup.send(
+            f"✅ **{nick}** guardado. Tu ficha está en <#{get_progress_value('canal_antecedentes')}> "
+            f"y ya puedes usar los botones del bot." + PIE_AVISO,
+            ephemeral=True,
+        )
+        await aviso.delete(delay=SEGUNDOS_AVISO)
+
+
+class AntecedentesPanelView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Dar mi nick", emoji="🎮", style=discord.ButtonStyle.primary, custom_id="antecedentes_nick_v1")
+    async def dar_nick(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not await falta_nick(interaction):
+            await aviso_breve(interaction, "✅ Ya diste tu nick. Si está mal, avisa al staff para que lo corrija.")
+
+
+async def publicar_panel_antecedentes(canal: discord.TextChannel):
+    e = discord.Embed(
+        title="📋 Antecedentes del team",
+        description=(
+            "Para estar en ENDCORE hay que dar el **nombre de tu cuenta de Minecraft**.\n\n"
+            "**1.** Pulsa **Dar mi nick** y escríbelo, solo una vez\n"
+            "**2.** El bot busca tus sanciones en la web pública de MineLatino\n"
+            "**3.** Tu ficha aparece aquí abajo"
+        ),
+        color=0x9B59B6,
+    )
+    e.add_field(
+        name="🔒 Es obligatorio",
+        value="Sin tu nick no podrás registrar shulkers ni End, elegir labor o reportarla.",
+        inline=False,
+    )
+    e.set_footer(text="ENDCORE TEAM · dar el nick de otra persona puede costarte el puesto")
+    msg = await obtener_mensaje_fijo(canal, "panel_antecedentes")
+    await msg.edit(content=None, embed=e, view=AntecedentesPanelView())
+    await fijar_panel(msg, canal)
+
+
+class VaciarAntecedentesView(discord.ui.View):
+    def __init__(self, autor_id: int):
+        super().__init__(timeout=180)
+        self.autor_id = autor_id
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        return interaction.user.id == self.autor_id
+
+    @discord.ui.button(label="Borrar todo y empezar de cero", style=discord.ButtonStyle.danger, emoji="🧹")
+    async def borrar(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.stop()
+        canal = interaction.channel
+        await interaction.response.edit_message(content="🧹 Vaciando el canal. Los mensajes de más de 14 días tardan más…", view=None)
+        try:
+            await dejar_solo_lectura(canal)
+            await canal.purge(limit=None, reason="Antecedentes: empezar de cero")
+            cursor.execute("UPDATE nicks SET message_id = NULL, consultado = 0")
+            set_progress_value("canal_antecedentes", str(canal.id))
+            await publicar_panel_antecedentes(canal)
+        except discord.HTTPException as e:
+            print(f"❌ Error al vaciar antecedentes: {e}")
+            await canal.send(f"❌ No pude terminar: `{e}`. Repite `!prepararantecedentes` para seguir.", delete_after=60)
+            return
+        await reintentar_antecedentes()
+
+    @discord.ui.button(label="Cancelar", style=discord.ButtonStyle.secondary)
+    async def cancelar(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.stop()
+        await interaction.response.edit_message(content="Cancelado. No se borró nada.", view=None)
+
+
+@bot.command(name="prepararantecedentes")
+@commands.has_permissions(administrator=True)
+async def prepararantecedentes(ctx):
+    """Escríbelo en #antecedentes: vacía el canal (pide confirmación) y publica el panel para dar el nick."""
+    if not await canal_listo_para_panel(ctx, "antecedente"):
+        return
+    n = sum([1 async for _ in ctx.channel.history(limit=None)])
+    await ctx.reply(
+        f"⚠️ Voy a borrar **los {n} mensajes** de {ctx.channel.mention}, sean de quien sean, y a cerrarlo para que solo "
+        "escriba el bot.\n**No se puede deshacer.** Si algo de aquí te sirve, guárdalo antes.",
+        view=VaciarAntecedentesView(ctx.author.id), mention_author=False,
+    )
+
+
+@bot.command(name="setnick")
+@commands.check(_es_staff_ctx)
+async def setnick(ctx, member: discord.Member, nick: str):
+    """Staff: !setnick @miembro Steve_123 → corrige su nick, o repite la consulta si es el mismo."""
+    if not get_progress_value("canal_antecedentes"):
+        await ctx.reply("❌ Primero usa `!prepararantecedentes` en el canal de antecedentes.", mention_author=False)
+        return
+    try:
+        cursor.execute(
+            "INSERT INTO nicks (user_id, nick) VALUES (?, ?) "
+            "ON CONFLICT(user_id) DO UPDATE SET nick = excluded.nick, consultado = 0", (member.id, nick),
+        )
+        db.commit()
+    except sqlite3.IntegrityError:
+        await ctx.reply(f"❌ **{nick}** ya está registrado por otra persona.", mention_author=False)
+        return
+    await publicar_antecedentes(member.id)
+    await ctx.reply(f"✅ {member.mention} → **{nick}**. Ficha actualizada.", mention_author=False)
+
+
+@bot.command(name="faltannick")
+@commands.check(_es_staff_ctx)
+async def faltannick(ctx):
+    """Staff: miembros ECR que todavía no han dado su nick."""
+    faltan = [m.mention for m in ctx.guild.get_role(ROLE_ECR_ID).members if not m.bot and not tiene_nick(m.id)]
+    texto = f"🎮 Faltan **{len(faltan)}** por dar su nick:\n{' '.join(faltan)}" if faltan else "✅ Todos los ECR dieron su nick."
+    await ctx.reply(texto[:1990], mention_author=False, allowed_mentions=discord.AllowedMentions.none())
+
+
+# ===============================
+# ANUNCIOS DEL STAFF (#actualizaciones → #importante)
+# ===============================
+def construir_embed_anuncio_staff(message: discord.Message) -> discord.Embed:
+    # La mención ya va fuera del recuadro: si la escribieron también, sobra.
+    texto = message.content.replace("@everyone", "").replace("@here", "").strip()
+    e = discord.Embed(description=texto, color=0x9B59B6)
+    imagen = next((a for a in message.attachments if (a.content_type or "").startswith("image/")), None)
+    if imagen:
+        e.set_image(url=f"attachment://{imagen.filename}")
+    e.set_footer(text="ENDCORE TEAM")
+    return e
+
+
+async def manejar_anuncio(message: discord.Message) -> bool:
+    """Publica en #importante lo que el staff escribe en el canal de anuncios. True si era un anuncio."""
+    if (
+        str(message.channel.id) != get_progress_value("canal_anuncios")
+        or message.type not in (discord.MessageType.default, discord.MessageType.reply)
+        or message.content.startswith("!")
+        or not (message.content or message.attachments)
+        or not isinstance(message.author, discord.Member) or not is_staff_member(message.author)
+    ):
+        return False
+    try:
+        msg = await bot.get_channel(IMPORTANTE_CHANNEL_ID).send(
+            f"@everyone\n📢 **Anuncio** · Por {message.author.mention}",
+            embed=construir_embed_anuncio_staff(message),
+            files=[await a.to_file() for a in message.attachments],
+            allowed_mentions=discord.AllowedMentions(everyone=True, users=False, roles=False),
+        )
+    except Exception as e:
+        print(f"❌ No se pudo publicar el anuncio: {e}")
+        await message.reply("❌ No se publicó en #importante. Si llevaba un archivo grande, prueba sin él.", mention_author=False)
+        return True
+    cursor.execute("INSERT INTO anuncios (origen_id, anuncio_id) VALUES (?, ?)", (message.id, msg.id))
+    db.commit()
+    await message.reply(
+        f"✅ Publicado: {msg.jump_url}\n-# ¿Un error? Edita tu mensaje y el anuncio se corrige solo, sin volver a avisar.",
+        mention_author=False,
+    )
+    return True
+
+
+@bot.event
+async def on_raw_message_edit(payload: discord.RawMessageUpdateEvent):
+    cursor.execute("SELECT anuncio_id FROM anuncios WHERE origen_id = ?", (payload.message_id,))
+    row = cursor.fetchone()
+    if not row:
+        return
+    try:
+        msg = await bot.get_channel(IMPORTANTE_CHANNEL_ID).fetch_message(row["anuncio_id"])
+        await msg.edit(embed=construir_embed_anuncio_staff(payload.message))
+    except discord.HTTPException as e:
+        print(f"⚠️ No pude corregir el anuncio {row['anuncio_id']}: {e}")
+
+
+@bot.command(name="canalanuncios")
+@commands.has_permissions(administrator=True)
+async def canalanuncios(ctx):
+    """Escríbelo en el canal de actualizaciones: lo que el staff ponga ahí saldrá en #importante con @everyone."""
+    importante = ctx.guild.get_channel(IMPORTANTE_CHANNEL_ID)
+    if not importante or ctx.channel.id == importante.id:
+        await ctx.reply("❌ Escríbelo en el canal del staff donde van a redactar, no en #importante.", mention_author=False)
+        return
+    permisos = importante.permissions_for(ctx.guild.me)
+    if not (permisos.send_messages and permisos.embed_links and permisos.attach_files and permisos.mention_everyone):
+        await ctx.reply(
+            f"❌ En {importante.mention} al bot le falta enviar mensajes, insertar enlaces, adjuntar archivos o mencionar a @everyone.",
+            mention_author=False,
+        )
+        return
+    set_progress_value("canal_anuncios", str(ctx.channel.id))
+    await ctx.reply(
+        f"✅ Listo. **Cada mensaje** que el staff escriba aquí se publica al momento en {importante.mention} con @everyone "
+        "y el nombre de quien lo escribió. Usen este canal solo para anunciar.",
+        mention_author=False, allowed_mentions=discord.AllowedMentions.none(),
+    )
+
+
+# ===============================
 # RESTRICCIÓN DEL CANAL END APORTADA
 # ===============================
 async def manejar_restriccion_canal_end_aportada(message: discord.Message) -> bool:
@@ -4871,7 +5231,7 @@ async def on_message(message: discord.Message):
     if message.author.bot:
         return
 
-    if await manejar_restriccion_canal_end_aportada(message):
+    if await manejar_restriccion_canal_end_aportada(message) or await manejar_anuncio(message):
         return
 
     await bot.process_commands(message)
@@ -5011,12 +5371,27 @@ async def quitarshulker(
             (nuevo, member.id, fecha_uso)
         )
     db.commit()
+    log_contabilidad(
+        "shulker_quitada", cantidad, user_id=member.id, username=member.display_name,
+        destino=destino, ref=f"fecha={fecha_uso}", actor_id=ctx.author.id,
+    )
+
+    if tabla != "shulker_evento":
+        # Lo anterior a !setnivel ya está dentro del nivel base: si esa cifra no baja también,
+        # las próximas shulkers registradas no sumarían niveles hasta compensarlo.
+        sufijo, total = ("", total_shulkers_all_time()) if tabla == "shulker" else ("_secundaria", total_secundaria_all_time())
+        base = int(get_progress_value(f"base_shulkers{sufijo}", "0") or 0)
+        if fecha_uso < get_progress_value(f"base_date{sufijo}", ""):
+            base -= cantidad
+        set_progress_value(f"base_shulkers{sufijo}", str(max(0, min(base, total))))
+        await otorgar_pa_end(ctx.guild, member.id, member.display_name)
 
     await ctx.reply(
         f"✅ Corregido **{destino}** de {member.mention}\n"
         f"📅 Fecha: `{fecha_uso}`\n"
         f"➖ Quitado: `{cantidad}`\n"
-        f"📊 Antes: `{actual}` → Ahora: `{nuevo}`",
+        f"📊 Antes: `{actual}` → Ahora: `{nuevo}`"
+        + ("" if tabla == "shulker_evento" else "\n📦 Si había salido del almacén, devuélvela con `!stocksumar`."),
         mention_author=False
     )
 
@@ -5186,7 +5561,11 @@ async def stafflogs(ctx, limite: int = 10):
 @bot.command(name="migrarevento")
 @commands.has_permissions(administrator=True)
 async def migrarevento(ctx):
-    """Mueve registros de Isla Principal desde el 25 de julio 2026 al Evento y los borra de Principal."""
+    """Mueve al evento activo lo registrado en Isla Principal desde que empezó, y lo borra de Principal."""
+    if not evento_usa_registro_shulker():
+        # Sin evento activo usaría la fecha del último y vaciaría meses de Isla Principal.
+        await ctx.reply("❌ No hay un evento de End activo: no se movió nada.", mention_author=False)
+        return
     start = str(EVENTO_START_DATE)
 
     cursor.execute("""
@@ -5197,7 +5576,7 @@ async def migrarevento(ctx):
     rows = cursor.fetchall()
 
     if not rows:
-        await ctx.reply("ℹ️ No hay registros desde el 25 de julio para migrar.", mention_author=False)
+        await ctx.reply("ℹ️ No hay registros desde que empezó el evento para migrar.", mention_author=False)
         return
 
     movidos = 0
@@ -5598,20 +5977,7 @@ async def crearevento(ctx):
 @commands.has_permissions(administrator=True)
 async def stock_cmd(ctx):
     """Muestra el stock actual de End en almacén."""
-    sp = get_stock_shulkers("principal")
-    ss = get_stock_shulkers("secundaria")
-    total = sp + ss
-    embed = discord.Embed(
-        title="📦 Stock de End — Almacén",
-        color=discord.Color.dark_blue(),
-        timestamp=utc_now()
-    )
-    embed.add_field(name="🏝️ Principal", value=format_stock_line("Stock", sp).replace("**Stock:** ", ""), inline=False)
-    embed.add_field(name="🌿 Secundaria", value=format_stock_line("Stock", ss).replace("**Stock:** ", ""), inline=False)
-    tpv, tr = shulkers_a_pv_y_shulkers(total)
-    embed.add_field(name="Σ Total", value=f"`{total:,}` shulkers (`{tpv}` PVs + `{tr}`)", inline=False)
-    embed.set_footer(text="!stocksumar | !stockquitar | !stockset | !publicarstock")
-    await ctx.reply(embed=embed, mention_author=False)
+    await ctx.reply(embed=construir_embed_stock(), mention_author=False)
 
 
 @bot.command(name="stocksumar")
@@ -5711,6 +6077,7 @@ async def publicarstock(ctx):
         )
         return
     await actualizar_panel_stock()
+    await quitar_paneles_stock_viejos()
     await ctx.reply("✅ Panel de stock actualizado.", mention_author=False)
 
 
@@ -6869,6 +7236,7 @@ async def on_ready():
     await actualizar_estado_evento()
     await sincronizar_mensajes_revision()
     await actualizar_panel_stock()
+    await quitar_paneles_stock_viejos()
     await actualizar_panel_cumpleanos()
     await anunciar_cumpleanos_del_dia()
     await actualizar_panel_labores()
