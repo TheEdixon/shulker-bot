@@ -134,7 +134,7 @@ class Antecedentes(Canales):
         for esperado in ("<@100>", "Baneo", "kitpvp", "Activa", r"\*hacks\*"):
             self.assertIn(esperado, e.description)
         self.assertEqual(e.color.value, 0xE74C3C)
-        self.assertIn("50", i.followup.send.await_args.args[0])
+        self.assertNotIn("<#", i.followup.send.await_args.args[0])  # el canal solo lo ve el staff
         i.followup.send.return_value.delete.assert_awaited_once()
 
     async def test_sin_sanciones(self):
@@ -180,6 +180,14 @@ class Antecedentes(Canales):
         self.assertIn("staff", self.aviso(await self.dar_nick("Otro")))
         self.assertIn("staff", self.aviso(await self.dar_nick("aNA", persona(101))))
         self.assertEqual(uno("SELECT COUNT(*) FROM nicks"), 1)
+
+    async def test_el_formulario_pide_el_nombre_exacto_y_cabe_en_discord(self):
+        d = b.NickModal().to_dict()
+        campo = d["components"][0]
+        self.assertIn("exacto", campo["label"].lower())
+        self.assertLessEqual(len(d["title"]), 45)
+        self.assertLessEqual(len(campo["label"]), 45)
+        self.assertLessEqual(len(campo["description"]), 100)
 
     async def test_rechaza_nick_invalido(self):
         self.assertIn("ECRx", self.aviso(await self.dar_nick("ECRxAna")))

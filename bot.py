@@ -4988,20 +4988,20 @@ async def falta_nick(interaction: discord.Interaction) -> bool:
     return True
 
 
-class NickModal(FormularioRegistro, title="Primero, tu nick de Minecraft"):
+class NickModal(FormularioRegistro, title="Primero, tu nombre de Minecraft"):
     def __init__(self):
         super().__init__()
         self.nick = discord.ui.TextInput(min_length=3, max_length=20, placeholder="Ej: Steve_123")
         self.add_item(discord.ui.Label(
-            text="Nombre de tu cuenta en MineLatino",
-            description="Obligatorio y solo una vez. No el de /nick: va sin ECRx.",
+            text="Tu nombre EXACTO del juego",
+            description="Letra por letra, como sale en tu cuenta. No el de /nick: va sin ECRx. Solo se da una vez.",
             component=self.nick,
         ))
 
     async def on_submit(self, interaction: discord.Interaction):
         nick, user_id = self.nick.value.strip(), interaction.user.id
         if not sanciones.nick_valido(nick):
-            await aviso_breve(interaction, "❌ Escribe el nombre real de tu cuenta: sin ECRx, sin espacios y sin tildes.")
+            await aviso_breve(interaction, "❌ Escribe el nombre exacto de tu cuenta: sin ECRx, sin espacios y sin tildes.")
             return
         try:
             cursor.execute("INSERT INTO nicks (user_id, nick) VALUES (?, ?)", (user_id, nick))
@@ -5013,8 +5013,8 @@ class NickModal(FormularioRegistro, title="Primero, tu nick de Minecraft"):
         await interaction.response.defer(ephemeral=True, thinking=True)
         await publicar_antecedentes(user_id)
         aviso = await interaction.followup.send(
-            f"✅ **{nick}** guardado. Tu ficha está en <#{get_progress_value('canal_antecedentes')}> "
-            f"y ya puedes usar los botones del bot." + PIE_AVISO,
+            f"✅ **{nick}** guardado. El staff ya puede ver tu historial público de MineLatino. "
+            "Pulsa otra vez el botón que querías usar.\n¿Lo escribiste mal? Avisa al staff para que lo corrija." + PIE_AVISO,
             ephemeral=True,
         )
         await aviso.delete(delay=SEGUNDOS_AVISO)
@@ -5034,7 +5034,7 @@ async def publicar_panel_antecedentes(canal: discord.TextChannel):
     e = discord.Embed(
         title="📋 Antecedentes del team",
         description=(
-            "Para estar en ENDCORE hay que dar el **nombre de tu cuenta de Minecraft**.\n\n"
+            "Para estar en ENDCORE hay que dar el **nombre exacto de tu cuenta de Minecraft**.\n\n"
             "**1.** Pulsa **Dar mi nick** y escríbelo, solo una vez\n"
             "**2.** El bot busca tus sanciones en la web pública de MineLatino\n"
             "**3.** Tu ficha aparece aquí abajo"
