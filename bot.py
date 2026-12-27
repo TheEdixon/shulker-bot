@@ -5,6 +5,7 @@ import json
 import sqlite3
 import discord
 import shutil
+import tag_nick
 from zoneinfo import ZoneInfo
 from datetime import date, timedelta, datetime
 from discord.ext import commands, tasks
@@ -288,6 +289,7 @@ class ShulkerBot(commands.Bot):
         self.add_view(StatsPanelView())
         self.add_view(BirthdayPanelView())
         self.add_view(LaboresPanelView())
+        self.add_view(TagPanelView())
         self.add_view(ReporteLaborPanelView())
         self.add_dynamic_items(ReporteAccion)
         self.add_view(AnuncioView())
@@ -2270,6 +2272,192 @@ async def cerrarsemana(ctx):
     """Admin: fuerza el cierre de la semana pasada (normalmente es automático)."""
     n = await cerrar_semana(semana_id(today_local() - timedelta(days=7)))
     await ctx.reply(f"✅ Semana pasada cerrada · {n} miembros con bono.", mention_author=False)
+
+
+# ===============================
+# TAG DEL TEAM (ECRxNick)
+# ===============================
+PERMISOS_PANEL_TAG = {
+    "manage_roles": "Gestionar permisos",
+    "manage_messages": "Gestionar mensajes",
+    "pin_messages": "Fijar mensajes",
+    "embed_links": "Insertar enlaces",
+    "attach_files": "Adjuntar archivos",
+}
+
+
+def archivo_tag(nick: str, colores: list[str], negrita: bool) -> discord.File:
+    return discord.File(io.BytesIO(tag_nick.imagen(nick, colores, negrita)), "tag.png")
+
+
+class TagNickView(discord.ui.View):
+    """Simulador privado: se marcan letras, se elige color, y la imagen y el código se rehacen."""
+
+    def __init__(self, nick: str):
+        super().__init__(timeout=840)  # Discord deja de permitir editar la respuesta privada a los 15 min
+        self.nick = nick
+        self.colores = tag_nick.colores_team(nick)
+        self.negrita = True
+        self.marcadas: list[int] = []
+        self.letras.max_values = len(nick)
+
+    def contenido(self) -> dict:
+        self.letras.options = [
+            discord.SelectOption(
+                label=f"{i + 1} · {letra}", value=str(i), emoji=tag_nick.COLORES[c][1],
+                description=tag_nick.COLORES[c][0], default=i in self.marcadas,
+            )
+            for i, (letra, c) in enumerate(zip(self.nick, self.colores))
+        ]
+        # Con un custom_id nuevo el menú vuelve a quedar libre y se puede repetir el mismo color.
+        self.letras.custom_id, self.color.custom_id = os.urandom(8).hex(), os.urandom(8).hex()
+        self.grosor.label = f"Negrita: {'sí' if self.negrita else 'no'}"
+        embed = discord.Embed(
+            title="🎨 Pinta tu nick",
+            description=(
+                "**1.** Marca las letras que quieras cambiar.\n"
+                "**2.** Elige su color. Repite hasta que te guste.\n"
+                "**3.** Copia el código de arriba y pégalo en el chat de MineLatino."
+            ),
+            color=0xAA00AA,
+        )
+        embed.set_image(url="attachment://tag.png")
+        embed.set_footer(text="ECRx es igual para todo el team · caduca tras 14 min sin usarlo")
+        codigo = tag_nick.codigo(self.nick, self.colores, self.negrita)
+        return {"content": f"```\n/nick {codigo}\n```", "embed": embed, "view": self}
+
+    async def _redibujar(self, interaction: discord.Interaction):
+        await interaction.response.edit_message(
+            **self.contenido(), attachments=[archivo_tag(self.nick, self.colores, self.negrita)]
+        )
+
+    @discord.ui.select(placeholder="1️⃣ Marca las letras a pintar", min_values=0, row=0)
+    async def letras(self, interaction: discord.Interaction, select: discord.ui.Select):
+        self.marcadas = [int(v) for v in select.values]
+        await interaction.response.defer()
+
+    @discord.ui.select(
+        placeholder="2️⃣ Elige el color (sin letras marcadas: todo el nick)",
+        options=[
+            discord.SelectOption(label=nombre, value=c, emoji=emoji, description=f"&{c}")
+            for c, (nombre, emoji, _) in tag_nick.COLORES.items()
+        ],
+        row=1,
+    )
+    async def color(self, interaction: discord.Interaction, select: discord.ui.Select):
+        for i in self.marcadas or range(len(self.nick)):
+            self.colores[i] = select.values[0]
+        self.marcadas = []
+        await self._redibujar(interaction)
+
+    @discord.ui.button(label="Negrita: sí", emoji="🅱️", style=discord.ButtonStyle.primary, row=2)
+    async def grosor(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.negrita = not self.negrita
+        await self._redibujar(interaction)
+
+    @discord.ui.button(label="Volver a empezar", emoji="↩️", style=discord.ButtonStyle.secondary, row=2)
+    async def reiniciar(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.colores, self.negrita, self.marcadas = tag_nick.colores_team(self.nick), True, []
+        await self._redibujar(interaction)
+
+
+class TagNickModal(discord.ui.Modal, title="Crear mi ECRxNick"):
+    nick = discord.ui.TextInput(
+        label="Tu nick, sin ECRx y sin espacios",
+        placeholder="Ej: TuNick",
+        min_length=3,
+        max_length=20,  # 16 del nick + ECRx, por si alguien lo escribe completo
+    )
+
+    async def on_submit(self, interaction: discord.Interaction):
+        nick = tag_nick.limpiar_nick(self.nick.value)
+        if not nick:
+            await interaction.response.send_message(
+                "❌ Ese nick no sirve en Minecraft. Usa de **3 a 16** letras sin tilde, números o `_`, **sin espacios**.",
+                ephemeral=True,
+            )
+            return
+        vista = TagNickView(nick)
+        await interaction.response.send_message(
+            **vista.contenido(), file=archivo_tag(nick, vista.colores, vista.negrita), ephemeral=True
+        )
+
+
+class TagPanelView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Crear mi ECRxNick", emoji="🎨", style=discord.ButtonStyle.primary, custom_id="tag_nick_v1")
+    async def crear(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(TagNickModal())
+
+
+async def publicar_panel_tag(canal: discord.TextChannel):
+    embed = discord.Embed(
+        title="🏷️ TAG OFICIAL · ENDCORE TEAM",
+        description=(
+            "Todos llevamos **ECRx** delante del nick, siempre con los mismos colores.\n"
+            "**Tu nick lo pintas tú, como más te guste.**\n\n"
+            "**1.** Pulsa el botón y escribe tu nick.\n"
+            "**2.** Pinta cada letra y mira cómo queda al momento.\n"
+            "**3.** Copia el código y pégalo en el chat de MineLatino."
+        ),
+        color=0xAA00AA,
+    )
+    embed.set_image(url="attachment://tag.png")
+    embed.set_footer(text="El simulador es privado: solo lo ves tú")
+    msg = await obtener_mensaje_fijo(canal, "panel_tag_team")
+    await msg.edit(
+        content=None, embed=embed, view=TagPanelView(),
+        attachments=[archivo_tag("TuNick", tag_nick.colores_team("TuNick"), True)],
+    )
+    if not msg.pinned:
+        await msg.pin(reason="Panel del tag del team")
+        async for aviso in canal.history(limit=5):  # quita el "fijó un mensaje" que deja Discord
+            if aviso.type is discord.MessageType.pins_add and aviso.author == bot.user:
+                await aviso.delete()
+
+
+async def actualizar_panel_tag():
+    canal = bot.get_channel(int(get_progress_value("canal_tag_team", "0") or 0))
+    if not canal:
+        return  # todavía no se usó !paneltag
+    try:
+        await publicar_panel_tag(canal)
+        print("✅ Panel del tag actualizado")
+    except Exception as e:
+        print(f"❌ Error en actualizar_panel_tag: {e}")
+
+
+@bot.command(name="paneltag")
+@commands.has_permissions(administrator=True)
+async def paneltag(ctx):
+    """Escríbelo en #tag-del-team: bloquea ese canal, publica el panel del tag y lo fija."""
+    canal, yo = ctx.channel, ctx.guild.me
+    if not isinstance(canal, discord.TextChannel) or "tag" not in canal.name:
+        # El comando cierra el canal donde se usa: así no se bloquea otro por error.
+        await ctx.reply("❌ Escribe este comando dentro del canal del tag (`tag-del-team`).", mention_author=False)
+        return
+    permisos = canal.permissions_for(yo)
+    faltan = [nombre for clave, nombre in PERMISOS_PANEL_TAG.items() if not getattr(permisos, clave)]
+    if faltan:
+        await ctx.reply(f"❌ Al bot le falta en este canal: **{', '.join(faltan)}**.", mention_author=False)
+        return
+    overwrites = dict(canal.overwrites)
+    for quien in {ctx.guild.default_role, *canal.overwrites}:
+        if quien == yo or (isinstance(quien, discord.Role) and quien.is_bot_managed()):
+            continue
+        overwrites[quien] = canal.overwrites_for(quien)
+        overwrites[quien].update(
+            send_messages=False, add_reactions=False, send_messages_in_threads=False,
+            create_public_threads=False, create_private_threads=False,
+        )
+    overwrites[yo] = canal.overwrites_for(yo)
+    overwrites[yo].update(view_channel=True, read_message_history=True, send_messages=True, embed_links=True, attach_files=True)
+    await canal.edit(overwrites=overwrites, reason="Panel del tag del team: solo lectura")
+    set_progress_value("canal_tag_team", str(canal.id))
+    await publicar_panel_tag(canal)
+    await ctx.message.delete()
 
 
 # ===============================
@@ -4420,6 +4608,7 @@ async def ranking_automatico():
     await anunciar_cumpleanos_del_dia()
     await tareas_puntos_periodicas()
     await actualizar_panel_labores()
+    await actualizar_panel_tag()
     try:
         key = f"backup_done_{local_date_str()}"
         if not get_progress_value(key, ""):
@@ -7510,6 +7699,7 @@ async def on_ready():
     await actualizar_panel_cumpleanos()
     await anunciar_cumpleanos_del_dia()
     await actualizar_panel_labores()
+    await actualizar_panel_tag()
 
 # ===============================
 # ERROR GLOBAL
