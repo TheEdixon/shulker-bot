@@ -212,8 +212,7 @@ def refresh_emoji_cache():
 TOKEN = os.getenv("DISCORD_TOKEN")
 
 COOLDOWN_SECONDS = 60
-END_UPLOAD_TIMEOUT_SECONDS = 120
-PUBLIC_EVIDENCE_DELETE_SECONDS = 60
+SEGUNDOS_AVISO = 15  # los avisos privados se borran solos para no llenar el canal
 
 TARGET_NEXT_LEVEL = 250_000_000
 DAILY_SHULKER_GOAL = 120
@@ -403,18 +402,6 @@ CREATE TABLE IF NOT EXISTS user_cooldowns (
     user_id INTEGER NOT NULL,
     expires_at TEXT NOT NULL,
     PRIMARY KEY (feature, user_id)
-)
-""")
-
-cursor.execute("""
-CREATE TABLE IF NOT EXISTS pending_end_uploads (
-    user_id INTEGER PRIMARY KEY,
-    username TEXT NOT NULL,
-    fecha TEXT NOT NULL,
-    cantidad INTEGER NOT NULL,
-    channel_id INTEGER NOT NULL,
-    created_at TEXT NOT NULL,
-    expires_at TEXT NOT NULL
 )
 """)
 
@@ -614,7 +601,6 @@ def asegurar_columna_si_no_existe(tabla: str, columna: str, definicion: str):
 
 asegurar_columna_si_no_existe("end_requests", "rejection_reason", "TEXT")
 asegurar_columna_si_no_existe("end_requests", "ubicacion", "TEXT")
-asegurar_columna_si_no_existe("pending_end_uploads", "ubicacion", "TEXT")
 asegurar_columna_si_no_existe("member_functions", "locked_until", "TEXT")
 
 # ===============================
@@ -1793,6 +1779,8 @@ async def setpa(ctx, clave: str, valor: int):
     db.commit()
     await ctx.reply(f"✅ `{clave}` ahora vale **{valor}**.", mention_author=False)
     await actualizar_panel_labores()
+    await publicar_boton_shulker()
+    await publicar_boton_end_aportada()
 
 
 # ===============================
@@ -3286,76 +3274,6 @@ def get_cooldown_remaining(feature: str, user_id: int) -> int:
     return restante
 
 # ===============================
-# PENDIENTES DE IMAGEN PERSISTENTES
-# ===============================
-def cleanup_expired_pending_end():
-    cursor.execute(
-        "DELETE FROM pending_end_uploads WHERE expires_at <= ?",
-        (iso_utc_now(),)
-    )
-    db.commit()
-
-def save_pending_end(
-    user_id: int,
-    username: str,
-    fecha: str,
-    cantidad: int,
-    channel_id: int,
-    ubicacion: str = "",
-):
-    now = utc_now()
-    expires = datetime.fromtimestamp(
-        now.timestamp() + END_UPLOAD_TIMEOUT_SECONDS,
-        tz=UTC_TZ
-    )
-
-    cursor.execute("""
-        INSERT OR REPLACE INTO pending_end_uploads
-        (user_id, username, fecha, cantidad, channel_id, created_at, expires_at, ubicacion)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    """, (
-        user_id,
-        username,
-        fecha,
-        cantidad,
-        channel_id,
-        now.isoformat(),
-        expires.isoformat(),
-        (ubicacion or "").strip()[:500],
-    ))
-    db.commit()
-
-def clear_pending_end(user_id: int):
-    cursor.execute("DELETE FROM pending_end_uploads WHERE user_id = ?", (user_id,))
-    db.commit()
-
-def get_pending_end(user_id: int):
-    cleanup_expired_pending_end()
-    cursor.execute("""
-        SELECT user_id, username, fecha, cantidad, channel_id, created_at, expires_at, ubicacion
-        FROM pending_end_uploads
-        WHERE user_id = ?
-    """, (user_id,))
-    row = cursor.fetchone()
-    return row
-
-def get_pending_end_remaining_seconds(user_id: int) -> int:
-    row = get_pending_end(user_id)
-    if not row:
-        return 0
-
-    expires_dt = parse_iso_datetime(row["expires_at"])
-    if not expires_dt:
-        clear_pending_end(user_id)
-        return 0
-
-    restante = int((expires_dt - utc_now()).total_seconds())
-    if restante <= 0:
-        clear_pending_end(user_id)
-        return 0
-    return restante
-
-# ===============================
 # REQUESTS / LOGS
 # ===============================
 def get_request_by_review_message_id(message_id: int):
@@ -3447,72 +3365,21 @@ async def log_staff_action(
         except Exception as e:
             print(f"⚠️ No se pudo enviar log al canal staff: {e}")
 
-def construir_embed_revision(request_row, reviewer_name: str | None = None):
-    request_id = request_row["id"]
-    user_id = request_row["user_id"]
-    cantidad = request_row["cantidad"]
-    fecha_registro = request_row["fecha"]
-    image_url = request_row["image_url"]
-    status = request_row["status"]
-    rejection_reason = request_row["rejection_reason"]
-    reviewed_by = request_row["reviewed_by"]
-    reviewed_at = request_row["reviewed_at"]
-    created_at = request_row["created_at"]
-
-    if status == "approved":
-        color = discord.Color.green()
-        estado_texto = "✅ APROBADO"
-    elif status == "rejected":
-        color = discord.Color.red()
-        estado_texto = "❌ RECHAZADO"
-    else:
-        color = discord.Color.orange()
-        estado_texto = "🟡 PENDIENTE"
-
-    embed = discord.Embed(
-        title="🪨 Solicitud de End aportada",
-        color=color,
-        timestamp=utc_now()
-    )
-
-    # ubicacion puede no existir en filas muy antiguas
-    try:
-        ubicacion = (request_row["ubicacion"] or "").strip()
-    except (KeyError, IndexError, TypeError):
-        ubicacion = ""
-
-    embed.add_field(name="👤 Usuario", value=f"<@{user_id}>", inline=True)
-    embed.add_field(name="📦 Cantidad", value=f"`{cantidad}` end aportada", inline=True)
-    embed.add_field(name="📅 Fecha", value=f"`{fecha_registro}`", inline=True)
-    if ubicacion:
-        embed.add_field(
-            name="📍 Dónde la dejó",
-            value=ubicacion[:1024],
-            inline=False
-        )
-    embed.add_field(name="📌 Estado", value=estado_texto, inline=False)
-    embed.add_field(name="🆔 Solicitud", value=f"`#{request_id}`", inline=True)
-    embed.add_field(name="🕒 Creada", value=f"`{created_at}`", inline=True)
-
-    if reviewer_name and reviewed_at:
-        embed.add_field(
-            name="🛡 Revisado por",
-            value=f"`{reviewer_name}`\n`{reviewed_at}`",
-            inline=False
-        )
-    elif reviewed_by and reviewed_at:
-        embed.add_field(
-            name="🛡 Revisado",
-            value=f"<@{reviewed_by}>\n`{reviewed_at}`",
-            inline=False
-        )
-
-    if status == "rejected" and rejection_reason:
-        embed.add_field(name="📝 Motivo de rechazo", value=rejection_reason[:1024], inline=False)
-
-    embed.set_image(url=image_url)
-    embed.set_footer(text=f"Solicitud #{request_id}")
-    return embed
+def construir_embed_revision(row) -> discord.Embed:
+    color, estado = {
+        "approved": (0x2ECC71, f"✅ Aprobada por <@{row['reviewed_by']}>"),
+        "rejected": (0xE74C3C, f"❌ Rechazada por <@{row['reviewed_by']}> · {row['rejection_reason']}"),
+    }.get(row["status"], (0xF1C40F, "🟡 Pendiente de revisión"))
+    e = discord.Embed(title=f"🪨 End aportada #{row['id']}", color=color)
+    e.add_field(name="Miembro", value=f"<@{row['user_id']}>", inline=True)
+    e.add_field(name="Cantidad", value=f"**{row['cantidad']}** shulkers", inline=True)
+    e.add_field(name="Fecha", value=row["fecha"], inline=True)
+    if row["ubicacion"]:
+        e.add_field(name="📍 Dónde la dejó", value=row["ubicacion"], inline=False)
+    e.add_field(name="Estado", value=estado, inline=False)
+    e.set_image(url=row["image_url"])
+    e.set_footer(text=f"ENDCORE TEAM · solicitud de End #{row['id']}")
+    return e
 
 # ===============================
 # PANEL PROGRESO (ISLA PRINCIPAL + SECUNDARIA)
@@ -4378,13 +4245,8 @@ def build_personal_stats_embed(member: discord.abc.User) -> discord.Embed:
         return f"Te faltan {value} {unidad} para Top 5 semanal"
 
     embed = discord.Embed(
-        title="🎯 Tus estadísticas personales",
-        description=(
-            "Este resumen es privado y se actualiza con los datos reales del bot.\n"
-            "Úsalo para medir tu progreso sin llenar el canal."
-        ),
-        color=discord.Color.dark_teal(),
-        timestamp=utc_now()
+        title="📊 Mi progreso",
+        color=0x9B59B6,
     )
 
     embed.add_field(
@@ -4435,123 +4297,108 @@ def build_personal_stats_embed(member: discord.abc.User) -> discord.Embed:
         inline=False
     )
 
-    embed.set_footer(text=f"Usuario: {member.display_name} | {footer_hora_local()}")
+    embed.set_footer(text=f"ENDCORE TEAM · {member.display_name} · {footer_hora_local()}")
     return embed
 
 # ===============================
 # PUBLICACIÓN / REPARACIÓN
 # ===============================
+def construir_embed_panel_shulker() -> discord.Embed:
+    e = discord.Embed(
+        title="📦 Registrar shulkers",
+        description=(
+            "¿Colocaste End en la isla? Súmala aquí y gana PA.\n\n"
+            "**1.** Pulsa **Registrar Shulker**\n"
+            "**2.** Elige la isla, de dónde salió la End y cuántas shulkers\n"
+            "**3.** Listo: tu total y el top se actualizan solos"
+        ),
+        color=0x9B59B6,
+    )
+    e.add_field(
+        name="⭐ Cuánto vale",
+        value=f"1 PA cada `{pa_valor('shulkers_por_pa')}` shulkers en las islas · los eventos cuentan aparte",
+        inline=False,
+    )
+    e.add_field(name="🎒 ¿Almacén o tuya?", value="Si salió del almacén del team, se resta del stock. Si es tuya, no.", inline=False)
+    e.set_footer(text="ENDCORE TEAM · registra solo lo que colocaste")
+    return e
+
+
+def construir_embed_panel_end() -> discord.Embed:
+    e = discord.Embed(
+        title="🪨 Registrar End aportada",
+        description=(
+            "¿Llevaste End al almacén del team? Repórtala y gana PA.\n\n"
+            "**1.** Pulsa **Registrar End Aportada**\n"
+            "**2.** Pon la cantidad, dónde la dejaste y sube la captura, todo en el mismo formulario\n"
+            "**3.** El staff la revisa y te llega un aviso por privado"
+        ),
+        color=0x9B59B6,
+    )
+    e.add_field(
+        name="⭐ Cuánto vale",
+        value=f"1 PA cada `{pa_valor('shulkers_por_pa')}` shulkers, cuando el staff la aprueba",
+        inline=False,
+    )
+    e.set_footer(text="ENDCORE TEAM · solo lo aprobado entra al top")
+    return e
+
+
+def construir_embed_panel_progreso() -> discord.Embed:
+    e = discord.Embed(
+        title="📊 Mi progreso",
+        description=(
+            "Mira tus shulkers, tu End aportada, tu puesto en los tops y cómo vas frente a la semana pasada.\n\n"
+            "🔒 Solo lo ves tú."
+        ),
+        color=0x9B59B6,
+    )
+    e.set_footer(text="ENDCORE TEAM · datos al momento")
+    return e
+
+
 async def publicar_boton_shulker():
-    form_channel = bot.get_channel(FORM_CHANNEL_ID)
-    if form_channel:
-        msg = await obtener_mensaje_fijo(form_channel, "form_boton")
-        await msg.edit(
-            content=None,
-            embed=discord.Embed(
-                title="📦 Registro de Shulker",
-                description=(
-                    "Presiona el botón para registrar.\n\n"
-                    "Al pulsar podrás elegir:\n"
-                    "🏝️ **Isla Principal**\n"
-                    "🌿 **Isla Secundaria**\n"
-                    "🎉 **Evento**"
-                ),
-                color=discord.Color.green(),
-                timestamp=utc_now()
-            ),
-            view=ShulkerButton()
-        )
+    canal = bot.get_channel(FORM_CHANNEL_ID)
+    if canal:
+        msg = await obtener_mensaje_fijo(canal, "form_boton")
+        await msg.edit(content=None, embed=construir_embed_panel_shulker(), view=ShulkerButton())
         print("✅ Botón fijo shulker actualizado")
 
+
 async def publicar_boton_end_aportada():
-    end_aporte_form_channel = bot.get_channel(END_APORTE_FORM_CHANNEL_ID)
-    if end_aporte_form_channel:
-        msg = await obtener_mensaje_fijo(end_aporte_form_channel, "form_boton_end_aportada")
-        await msg.edit(
-            content=None,
-            embed=discord.Embed(
-                title="🪨 Registro de End Aportada",
-                description=(
-                    "Presiona el botón para registrar tu End aportada.\n\n"
-                    "📌 Flujo:\n"
-                    "1. Abres el formulario\n"
-                    "2. Escribes la cantidad\n"
-                    "3. Subes una imagen como evidencia\n"
-                    "4. El staff revisa\n"
-                    "5. Solo lo aprobado entra al top público\n\n"
-                    "⚠️ En este canal no se permite escribir texto.\n"
-                    "Solo se acepta la imagen de evidencia después de registrar la cantidad."
-                ),
-                color=discord.Color.blurple(),
-                timestamp=utc_now()
-            ),
-            view=EndAportadoButton()
-        )
+    canal = bot.get_channel(END_APORTE_FORM_CHANNEL_ID)
+    if canal:
+        msg = await obtener_mensaje_fijo(canal, "form_boton_end_aportada")
+        await msg.edit(content=None, embed=construir_embed_panel_end(), view=EndAportadoButton())
         print("✅ Botón fijo END aportada actualizado")
+
 
 async def publicar_panel_estadisticas():
     try:
-        if not STATS_PANEL_CHANNEL_ID:
-            return
-
-        channel = bot.get_channel(STATS_PANEL_CHANNEL_ID)
-        if not channel:
+        canal = bot.get_channel(STATS_PANEL_CHANNEL_ID)
+        if not canal:
             print("⚠️ No se encontró STATS_PANEL_CHANNEL_ID")
             return
-
-        msg = await obtener_mensaje_fijo(channel, "panel_estadisticas_personales")
-        embed = discord.Embed(
-            title="📊 Panel de estadísticas personales",
-            description=(
-                "Presiona el botón para ver tu resumen privado.\n\n"
-                "🔒 La respuesta será **ephemeral** y solo tú podrás verla.\n"
-                "📦 Incluye shulkers, End aportada, progreso y rendimiento."
-            ),
-            color=discord.Color.dark_teal(),
-            timestamp=utc_now()
-        )
-        await msg.edit(content=None, embed=embed, view=StatsPanelView())
+        msg = await obtener_mensaje_fijo(canal, "panel_estadisticas_personales")
+        await msg.edit(content=None, embed=construir_embed_panel_progreso(), view=StatsPanelView())
         print("✅ Panel de estadísticas personales actualizado")
     except Exception as e:
         print(f"❌ Error en publicar_panel_estadisticas: {e}")
 
+
 async def sincronizar_mensajes_revision():
-    try:
-        review_channel = bot.get_channel(END_APORTE_REVIEW_CHANNEL_ID)
-        if not review_channel:
-            print("⚠️ No se encontró canal de revisión para sincronizar")
-            return
-
-        cursor.execute("""
-            SELECT id, review_message_id
-            FROM end_requests
-            WHERE review_message_id IS NOT NULL
-        """)
-        rows = cursor.fetchall()
-
-        actualizados = 0
-
-        for row in rows:
-            request_id = row["id"]
-            review_message_id = row["review_message_id"]
-
-            request_row = get_request_by_id(request_id)
-            if not request_row:
-                continue
-
-            disabled = request_row["status"] != "pending"
-
-            try:
-                msg = await review_channel.fetch_message(review_message_id)
-                embed = construir_embed_revision(request_row)
-                await msg.edit(embed=embed, view=EndReviewView(disabled=disabled))
-                actualizados += 1
-            except Exception as e:
-                print(f"⚠️ No se pudo sincronizar revisión #{request_id}: {e}")
-
-        print(f"✅ Mensajes de revisión sincronizados: {actualizados}")
-    except Exception as e:
-        print(f"❌ Error en sincronizar_mensajes_revision: {e}")
+    """Al arrancar, repasa solo las solicitudes pendientes: las revisadas ya no cambian."""
+    canal = bot.get_channel(END_APORTE_REVIEW_CHANNEL_ID)
+    if not canal:
+        print("⚠️ No se encontró canal de revisión para sincronizar")
+        return
+    cursor.execute("SELECT * FROM end_requests WHERE review_message_id IS NOT NULL AND status = 'pending'")
+    for row in cursor.fetchall():
+        try:
+            msg = await canal.fetch_message(row["review_message_id"])
+            await msg.edit(embed=construir_embed_revision(row), view=EndReviewView())
+        except Exception as e:
+            print(f"⚠️ No se pudo sincronizar revisión #{row['id']}: {e}")
 
 # ===============================
 # TASK
@@ -4597,7 +4444,6 @@ async def schedule_ranking_update(destino: str):
 @tasks.loop(hours=1)
 async def ranking_automatico():
     cleanup_expired_cooldowns()
-    cleanup_expired_pending_end()
     await actualizar_todos_los_ranking()
     await actualizar_panel_progreso()
     await actualizar_rankings_end()
@@ -4618,429 +4464,251 @@ async def ranking_automatico():
     except Exception as e:
         print(f"⚠️ backup auto: {e}")
 
-async def actualizar_shulker_post_registro(
-    interaction: discord.Interaction,
-    cantidad_int: int,
-    nuevo_total: int,
-    destino: str = "principal"
-):
+async def actualizar_shulker_post_registro(interaction: discord.Interaction, cantidad: int, total: int, destino: str):
     try:
-        nombres = {
-            "principal": "Isla Principal",
-            "secundaria": "Isla Secundaria",
-            "evento": "Evento"
-        }
-        nombre_destino = nombres.get(destino, destino)
-
-        colores = {
-            "principal": discord.Color.green(),
-            "secundaria": discord.Color.teal(),
-            "evento": discord.Color.gold()
-        }
-        color = colores.get(destino, discord.Color.green())
-
-        emojis = {
-            "principal": "🏝️",
-            "secundaria": "🌿",
-            "evento": "🎉"
-        }
-        emoji = emojis.get(destino, "📦")
-
-        # 1) Log inmediato (lo que el usuario ve más rápido)
-        end_channel = interaction.client.get_channel(END_CHANNEL_ID)
-        if end_channel:
-            embed = discord.Embed(
-                title=f"{emoji} Registro de Shulker",
+        emoji, nombre, _ = DESTINOS_SHULKER[destino]
+        canal = bot.get_channel(END_CHANNEL_ID)
+        if canal:
+            await canal.send(embed=discord.Embed(
                 description=(
-                    f"👤 {interaction.user.mention}\n"
-                    f"📍 Destino: **{nombre_destino}**\n"
-                    f"➕ Registró: `{cantidad_int}`\n"
-                    f"📊 Total hoy: `{nuevo_total}`"
+                    f"{emoji} {interaction.user.mention} registró **{cantidad}** shulkers en **{nombre}** "
+                    f"· hoy lleva **{total}**"
                 ),
-                color=color,
-                timestamp=utc_now()
-            )
-            await end_channel.send(embed=embed)
-
-        # 2) Ranking con debounce (agrupa varios registros seguidos)
+                color=0x9B59B6,
+            ))
         await schedule_ranking_update(destino)
-
     except Exception as e:
         print(f"❌ Error en actualizar_shulker_post_registro: {e}")
 
 # ===============================
-# MENÚ DE DESTINO + MODAL SHULKER
+# FORMULARIOS DE REGISTRO (SHULKERS Y END APORTADA)
 # ===============================
-class DestinoSelect(discord.ui.Select):
+# destino -> (emoji, nombre, tabla)
+DESTINOS_SHULKER = {
+    "principal": ("🏝️", "Isla Principal", "shulker"),
+    "secundaria": ("🌿", "Isla Secundaria", "shulker_secundaria"),
+    "evento": ("🎉", "Evento", "shulker_evento"),
+}
+PIE_AVISO = f"\n-# Este aviso se borra solo en {SEGUNDOS_AVISO} segundos"
+CANTIDAD_INVALIDA = "❌ Escribe la cantidad solo con números, sin puntos ni letras. Ej: `27`"
+
+
+async def aviso_breve(interaction: discord.Interaction, texto: str):
+    """Respuesta privada que se borra sola."""
+    await interaction.response.send_message(texto + PIE_AVISO, ephemeral=True, delete_after=SEGUNDOS_AVISO)
+
+
+def leer_cantidad(texto: str) -> int | None:
+    """Entero mayor que 0, o None si no se entiende."""
+    texto = texto.strip()
+    return (int(texto) or None) if texto.isdecimal() else None
+
+
+class FormularioRegistro(discord.ui.Modal):
+    async def on_error(self, interaction: discord.Interaction, error: Exception):
+        print(f"❌ Error en {type(self).__name__}: {type(error).__name__}: {error}")
+        enviar = interaction.followup.send if interaction.response.is_done() else interaction.response.send_message
+        await enviar("❌ Algo falló. Mira **Mi progreso** antes de repetir, por si ya se guardó.", ephemeral=True)
+
+
+class ShulkerModal(FormularioRegistro, title="Registrar shulkers"):
     def __init__(self):
-        options = [
-            discord.SelectOption(
-                label="Isla Principal",
-                value="principal",
-                emoji="🏝️",
-                description="Se suma al ranking principal"
-            ),
-            discord.SelectOption(
-                label="Isla Secundaria",
-                value="secundaria",
-                emoji="🌿",
-                description="Se suma al ranking de la isla secundaria"
-            ),
+        super().__init__()
+        destinos = [
+            discord.SelectOption(label=nombre, value=key, emoji=emoji)
+            for key, (emoji, nombre, _) in DESTINOS_SHULKER.items() if key != "evento"
         ]
         if evento_usa_registro_shulker():
-            options.append(
-                discord.SelectOption(
-                    label=f"Evento: {EVENTO_NOMBRE[:60]}",
-                    value="evento",
-                    emoji="🎉",
-                    description=f"Meta {EVENTO_GOAL_PVS} PVs — en curso"
-                )
-            )
-        super().__init__(
-            placeholder="¿Dónde quieres registrar las shulkers?",
-            options=options,
-            min_values=1,
-            max_values=1,
-            custom_id="destino_shulker_select_v1"
-        )
+            destinos.append(discord.SelectOption(
+                label=f"Evento: {EVENTO_NOMBRE[:60]}", value="evento", emoji="🎉", description=f"Meta {EVENTO_GOAL_PVS} PVs"
+            ))
+        self.destino = discord.ui.Select(options=destinos, placeholder="Elige dónde")
+        self.origen = discord.ui.Select(placeholder="Elige el origen", options=[
+            discord.SelectOption(label="Del almacén del team", value="almacen", emoji="📦", description="Se resta del stock"),
+            discord.SelectOption(label="Mía / otra fuente", value="propia", emoji="🎒", description="No resta stock"),
+        ])
+        self.cantidad = discord.ui.TextInput(max_length=5, placeholder="Ej: 27")
+        self.add_item(discord.ui.Label(text="¿Dónde las colocaste?", component=self.destino))
+        self.add_item(discord.ui.Label(text="¿De dónde salió la End?", component=self.origen))
+        self.add_item(discord.ui.Label(text="¿Cuántas shulkers?", component=self.cantidad))
 
-    async def callback(self, interaction: discord.Interaction):
-        destino = self.values[0]
+    async def on_submit(self, interaction: discord.Interaction):
+        user_id, username = interaction.user.id, interaction.user.display_name
+        destino, cantidad = self.destino.values[0], leer_cantidad(self.cantidad.value)
+        restante = get_cooldown_remaining("shulker_normal", user_id)
+        if restante:
+            await aviso_breve(interaction, f"⏳ Espera `{restante}` segundos antes de registrar otra vez.")
+            return
+        if not cantidad:
+            await aviso_breve(interaction, CANTIDAD_INVALIDA)
+            return
         if destino == "evento" and not evento_usa_registro_shulker():
-            await interaction.response.send_message(
-                "🏁 No hay un evento de End activo para registrar shulkers.",
-                ephemeral=True
-            )
-            try:
-                await interaction.message.delete()
-            except Exception:
-                pass
+            await aviso_breve(interaction, "🏁 Ese evento ya terminó.")
             return
 
-        # Principal / Secundaria: preguntar origen (almacén vs propia)
-        if destino in ("principal", "secundaria"):
-            await interaction.response.send_message(
-                f"📦 **¿De dónde salió la End** que vas a registrar en "
-                f"**{'Isla Principal' if destino == 'principal' else 'Isla Secundaria'}**?\n\n"
-                f"• **Del almacén del team** → se resta del stock\n"
-                f"• **Mía / otra fuente** → solo ranking, **no** resta stock",
-                view=OrigenEndView(destino=destino),
-                ephemeral=True
+        emoji, nombre, tabla = DESTINOS_SHULKER[destino]
+        origen = None if destino == "evento" else self.origen.values[0]
+        hoy = local_date_str()
+        cursor.execute(f"""
+            INSERT INTO {tabla} (user_id, username, fecha, total)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(user_id, fecha)
+            DO UPDATE SET
+                total = total + excluded.total,
+                username = excluded.username
+        """, (user_id, username, hoy, cantidad))
+        db.commit()
+        set_cooldown("shulker_normal", user_id, COOLDOWN_SECONDS)
+        cursor.execute(f"SELECT total FROM {tabla} WHERE user_id = ? AND fecha = ?", (user_id, hoy))
+        total = int(cursor.fetchone()["total"])
+        log_contabilidad(
+            "shulker_puesta", cantidad, user_id=user_id, username=username, destino=destino,
+            ref=f"origen={origen}", nota=f"tabla={tabla} total_dia={total}", actor_id=user_id,
+        )
+
+        texto = f"✅ **+{cantidad} shulkers** en {emoji} {nombre} · hoy llevas **{total}**"
+        if origen == "almacen":
+            restado, queda = remove_stock_shulkers(
+                destino, cantidad, user_id=user_id, username=username,
+                ref="registro_puesta", nota="origen=almacen", actor_id=user_id,
             )
-            try:
-                await interaction.message.delete()
-            except Exception:
-                pass
-            return
-
-        await interaction.response.send_modal(ShulkerModal(destino=destino, origen=None))
-        try:
-            await interaction.message.delete()
-        except Exception:
-            pass
+            texto += f"\n📦 Se restaron **{restado}** del almacén · quedan **{queda}**"
+            if restado < cantidad:
+                texto += f"\n⚠️ No había más en stock: las otras **{cantidad - restado}** no se restaron."
+            asyncio.create_task(actualizar_panel_stock())
+        if destino != "evento":
+            asyncio.create_task(otorgar_pa_end(interaction.guild, user_id, username))
+        asyncio.create_task(actualizar_shulker_post_registro(interaction, cantidad, total, destino))
+        print(f"✅ Registro {nombre} para {username}: +{cantidad} (origen={origen})")
+        await aviso_breve(interaction, texto)
 
 
-class DestinoView(discord.ui.View):
+class EndAportadoModal(FormularioRegistro, title="Registrar End aportada"):
     def __init__(self):
-        super().__init__(timeout=60)
-        self.add_item(DestinoSelect())
-
-
-class OrigenEndView(discord.ui.View):
-    def __init__(self, destino: str):
-        super().__init__(timeout=60)
-        self.destino = destino
-
-    @discord.ui.button(
-        label="Del almacén del team",
-        style=discord.ButtonStyle.primary,
-        emoji="📦"
-    )
-    async def origen_almacen(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.send_modal(
-            ShulkerModal(destino=self.destino, origen="almacen")
-        )
-
-    @discord.ui.button(
-        label="Mía / otra fuente",
-        style=discord.ButtonStyle.secondary,
-        emoji="🎒"
-    )
-    async def origen_propia(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.send_modal(
-            ShulkerModal(destino=self.destino, origen="propia")
-        )
-
-
-class ShulkerModal(discord.ui.Modal, title="Registro de Shulker"):
-    cantidad = discord.ui.TextInput(label="¿Cuántas shulker colocaste?", required=True)
-
-    def __init__(self, destino: str = "principal", origen: str | None = None):
         super().__init__()
-        self.destino = destino
-        # "almacen" | "propia" | None (evento)
-        self.origen = origen
+        self.cantidad = discord.ui.TextInput(max_length=5, placeholder="Ej: 27")
+        self.ubicacion = discord.ui.TextInput(
+            style=discord.TextStyle.paragraph, min_length=3, max_length=500,
+            placeholder="Ej: cofre del spawn de la isla principal, fila 3",
+        )
+        self.captura = discord.ui.FileUpload(min_values=1, max_values=1)
+        self.add_item(discord.ui.Label(text="¿Cuántas shulkers de End aportaste?", component=self.cantidad))
+        self.add_item(discord.ui.Label(text="¿Dónde las dejaste?", component=self.ubicacion))
+        self.add_item(discord.ui.Label(text="Captura de evidencia", description="Una imagen", component=self.captura))
 
     async def on_submit(self, interaction: discord.Interaction):
+        user_id, username = interaction.user.id, interaction.user.display_name
+        cantidad, ubicacion = leer_cantidad(self.cantidad.value), self.ubicacion.value.strip()
+        imagen = self.captura.values[0]
+        restante = get_cooldown_remaining("end_aportada", user_id)
+        if restante:
+            await aviso_breve(interaction, f"⏳ Espera `{restante}` segundos antes de registrar otra aportación.")
+            return
+        if not cantidad:
+            await aviso_breve(interaction, CANTIDAD_INVALIDA)
+            return
+        if len(ubicacion) < 3:
+            await aviso_breve(interaction, "❌ Indica dónde dejaste la End, para que el staff la encuentre.")
+            return
+        if not (imagen.content_type or "").startswith("image/"):
+            await aviso_breve(interaction, "❌ La evidencia debe ser una imagen.")
+            return
+        review = bot.get_channel(END_APORTE_REVIEW_CHANNEL_ID)
+        if not review:
+            await aviso_breve(interaction, "❌ No encontré el canal de revisiones. Avisa al staff.")
+            return
+
+        # La espera empieza antes de subir la imagen: así un doble envío no crea dos solicitudes.
+        set_cooldown("end_aportada", user_id, COOLDOWN_SECONDS)
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        archivo = "evidencia" + os.path.splitext(imagen.filename)[1].lower()
+        cursor.execute(
+            "INSERT INTO end_requests (user_id, username, fecha, cantidad, image_url, status, created_at, ubicacion) "
+            "VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)",
+            # attachment:// apunta a la imagen del propio mensaje y no caduca como los enlaces de Discord.
+            (user_id, username, local_date_str(), cantidad, f"attachment://{archivo}", local_datetime_str(), ubicacion),
+        )
+        rid = cursor.lastrowid
+        db.commit()
         try:
-            user_id = interaction.user.id
-            await interaction.response.defer(ephemeral=True)
-
-            restante = get_cooldown_remaining("shulker_normal", user_id)
-            if restante > 0:
-                await interaction.followup.send(
-                    f"⏳ Espera `{restante}` segundos antes de registrar otra vez.",
-                    ephemeral=True
-                )
-                return
-
-            try:
-                cantidad_int = int(self.cantidad.value)
-                if cantidad_int <= 0:
-                    raise ValueError
-            except ValueError:
-                await interaction.followup.send("❌ Número inválido.", ephemeral=True)
-                return
-
-            if self.destino == "evento" and not evento_usa_registro_shulker():
-                await interaction.followup.send(
-                    "🏁 No hay un evento de End activo para registrar shulkers.",
-                    ephemeral=True
-                )
-                return
-
-            hoy = local_date_str()
-            username = interaction.user.display_name
-
-            if self.destino == "principal":
-                tabla = "shulker"
-            elif self.destino == "secundaria":
-                tabla = "shulker_secundaria"
-            else:
-                tabla = "shulker_evento"
-
-            cursor.execute(f"""
-                INSERT INTO {tabla} (user_id, username, fecha, total)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(user_id, fecha)
-                DO UPDATE SET
-                    total = total + excluded.total,
-                    username = excluded.username
-            """, (user_id, username, hoy, cantidad_int))
+            msg = await review.send(
+                embed=construir_embed_revision(get_request_by_id(rid)),
+                file=await imagen.to_file(filename=archivo),
+                view=EndReviewView(),
+            )
+        except Exception as e:
+            print(f"❌ No se pudo enviar la solicitud END #{rid} al staff: {e}")
+            cursor.execute("DELETE FROM end_requests WHERE id = ?", (rid,))
+            set_cooldown("end_aportada", user_id, 0)
+            texto = "❌ No pude enviar tu captura al staff y no se registró nada. Inténtalo otra vez."
+        else:
+            cursor.execute("UPDATE end_requests SET review_message_id = ? WHERE id = ?", (msg.id, rid))
             db.commit()
+            texto = f"✅ **Solicitud #{rid} enviada** · {cantidad} shulkers. El staff la revisará y te llegará un aviso por privado."
+            await log_staff_action("end_request_created", rid, user_id, username, user_id, username, cantidad)
+            print(f"✅ Solicitud END #{rid} creada por {username}")
+        aviso = await interaction.followup.send(texto + PIE_AVISO, ephemeral=True)
+        await aviso.delete(delay=SEGUNDOS_AVISO)
 
-            set_cooldown("shulker_normal", user_id, COOLDOWN_SECONDS)
-            if tabla != "shulker_evento":
-                asyncio.create_task(otorgar_pa_end(interaction.guild, user_id, username))
-
-            cursor.execute(
-                f"SELECT total FROM {tabla} WHERE user_id = ? AND fecha = ?",
-                (user_id, hoy)
-            )
-            row = cursor.fetchone()
-            nuevo_total = int(row["total"] or 0) if row else cantidad_int
-
-            nombres = {
-                "principal": "Isla Principal",
-                "secundaria": "Isla Secundaria",
-                "evento": "Evento"
-            }
-            nombre_destino = nombres.get(self.destino, self.destino)
-
-            log_contabilidad(
-                "shulker_puesta",
-                cantidad_int,
-                user_id=user_id,
-                username=username,
-                destino=self.destino,
-                ref=f"origen={self.origen}",
-                nota=f"tabla={tabla} total_dia={nuevo_total}",
-                actor_id=user_id,
-            )
-
-            # Contabilidad de almacén (solo principal / secundaria)
-            stock_msg = ""
-            if self.destino in ("principal", "secundaria") and self.origen == "almacen":
-                restado, queda = remove_stock_shulkers(
-                    self.destino,
-                    cantidad_int,
-                    user_id=user_id,
-                    username=username,
-                    ref="registro_puesta",
-                    nota="origen=almacen",
-                    actor_id=user_id,
-                )
-                if restado == 0:
-                    stock_msg = (
-                        f"\n📦 Stock **{nombre_destino}**: no había End en almacén "
-                        f"(quedó en `0`). El registro **sí** se guardó."
-                    )
-                elif restado < cantidad_int:
-                    stock_msg = (
-                        f"\n📦 Del almacén se restaron solo `{restado}` "
-                        f"(había menos stock). El resto se trató como propio.\n"
-                        f"📉 Stock restante **{nombre_destino}**: `{queda}` shulkers."
-                    )
-                else:
-                    stock_msg = (
-                        f"\n📦 Restado del almacén: `{restado}` shulkers.\n"
-                        f"📉 Stock restante **{nombre_destino}**: `{queda}` shulkers."
-                    )
-                asyncio.create_task(actualizar_panel_stock())
-            elif self.destino in ("principal", "secundaria") and self.origen == "propia":
-                stock_msg = "\n🎒 Origen: **propia / otra fuente** (no se restó del almacén)."
-            elif self.destino in ("principal", "secundaria") and self.origen is None:
-                stock_msg = (
-                    "\n⚠️ No se indicó origen (almacén/propia). "
-                    "**No se restó stock**. Avisa a staff si salió del almacén."
-                )
-
-            msg = await interaction.followup.send(
-                f"✅ Registro guardado en **{nombre_destino}**.\n"
-                f"Añadiste `{cantidad_int}` shulkers. Total de hoy: `{nuevo_total}`."
-                f"{stock_msg}",
-                ephemeral=True
-            )
-
-            async def _borrar_exito():
-                await asyncio.sleep(8)
-                try:
-                    await msg.delete()
-                except Exception:
-                    pass
-
-            asyncio.create_task(_borrar_exito())
-
-            asyncio.create_task(
-                actualizar_shulker_post_registro(
-                    interaction, cantidad_int, nuevo_total, destino=self.destino
-                )
-            )
-
-            print(
-                f"✅ Registro {nombre_destino} para {username}: +{cantidad_int} "
-                f"(origen={self.origen})"
-            )
-        except Exception as e:
-            print(f"❌ Error en modal on_submit: {e}")
-            try:
-                await interaction.followup.send(
-                    f"❌ Error al guardar: `{type(e).__name__}: {e}`",
-                    ephemeral=True
-                )
-            except Exception:
-                pass
-
-    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
-        print(f"❌ Error en ShulkerModal.on_error: {error}")
-        if not interaction.response.is_done():
-            await interaction.response.send_message(
-                "❌ Ocurrió un error en el formulario.",
-                ephemeral=True
-            )
 
 # ===============================
-# MODAL END APORTADA
+# REVISIÓN DEL STAFF
 # ===============================
-class EndAportadoModal(discord.ui.Modal, title="Registro de End Aportada"):
-    cantidad = discord.ui.TextInput(
-        label="¿Cuántas shulkers de End aportaste?",
-        required=True,
-        max_length=8
+async def solicitud_revisable(interaction: discord.Interaction, message_id: int):
+    """La solicitud pendiente de ese mensaje, o None después de avisar por qué no se puede revisar."""
+    row = get_request_by_review_message_id(message_id)
+    if not isinstance(interaction.user, discord.Member) or not is_staff_member(interaction.user):
+        await aviso_breve(interaction, "🔒 Solo el staff puede revisar solicitudes.")
+    elif not row:
+        await aviso_breve(interaction, "❌ No encontré la solicitud de este mensaje.")
+    elif row["status"] != "pending":
+        await aviso_breve(interaction, "ℹ️ Esta solicitud ya fue revisada.")
+    else:
+        return row
+    return None
+
+
+async def cerrar_solicitud(interaction: discord.Interaction, row, status: str, aviso: str, motivo: str | None = None) -> bool:
+    """Marca la solicitud (y si se aprueba la suma, en la misma transacción), actualiza el mensaje y avisa al miembro."""
+    cursor.execute(
+        "UPDATE end_requests SET status = ?, rejection_reason = ?, reviewed_by = ?, reviewed_at = ? "
+        "WHERE id = ? AND status = 'pending'",
+        (status, motivo, interaction.user.id, local_datetime_str(), row["id"]),
     )
-    ubicacion = discord.ui.TextInput(
-        label="¿Dónde las dejaste?",
-        style=discord.TextStyle.paragraph,
-        required=True,
-        max_length=500,
-        placeholder="Ej: Cofre del spawn isla principal, fila 3 / Chunk X,Z / Almacén team..."
+    cerrada = cursor.rowcount > 0
+    if cerrada and status == "approved":
+        cursor.execute("""
+            INSERT INTO end_aportado (user_id, username, fecha, total)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(user_id, fecha)
+            DO UPDATE SET
+                total = total + excluded.total,
+                username = excluded.username
+        """, (row["user_id"], row["username"], row["fecha"], row["cantidad"]))
+    db.commit()
+    if not cerrada:
+        await aviso_breve(interaction, "ℹ️ Esta solicitud ya fue revisada.")
+        return False
+    await interaction.response.edit_message(embed=construir_embed_revision(get_request_by_id(row["id"])), view=None)
+    try:
+        usuario = await bot.fetch_user(row["user_id"])
+        await usuario.send(aviso)
+    except Exception as e:  # casi siempre: tiene los mensajes privados cerrados
+        print(f"⚠️ No pude avisar por privado a {row['username']}: {e}")
+    await log_staff_action(
+        f"end_request_{status}", row["id"], row["user_id"], row["username"],
+        interaction.user.id, interaction.user.display_name, row["cantidad"], motivo,
     )
+    print(f"✅ Solicitud END #{row['id']} {status} por {interaction.user}")
+    return True
 
-    async def on_submit(self, interaction: discord.Interaction):
-        try:
-            user_id = interaction.user.id
 
-            # Responde de inmediato para evitar el timeout visual del modal
-            await interaction.response.defer(ephemeral=True, thinking=False)
-
-            pendiente = get_pending_end(user_id)
-            if pendiente:
-                restante = get_pending_end_remaining_seconds(user_id)
-                await interaction.followup.send(
-                    f"⏳ Ya tienes un registro pendiente de evidencia. "
-                    f"Sube la imagen en este canal o espera `{max(1, restante)}` segundos para que expire.",
-                    ephemeral=True
-                )
-                return
-
-            restante = get_cooldown_remaining("end_aportada", user_id)
-            if restante > 0:
-                await interaction.followup.send(
-                    f"⏳ Espera `{restante}` segundos antes de registrar otra aportación.",
-                    ephemeral=True
-                )
-                return
-
-            try:
-                cantidad_int = int(self.cantidad.value)
-                if cantidad_int <= 0:
-                    raise ValueError
-            except ValueError:
-                await interaction.followup.send(
-                    "❌ Número inválido. Debes escribir un número entero mayor que 0.",
-                    ephemeral=True
-                )
-                return
-
-            ubicacion_txt = str(self.ubicacion.value or "").strip()
-            if len(ubicacion_txt) < 3:
-                await interaction.followup.send(
-                    "❌ Indica con más detalle **dónde dejaste** la End (mín. 3 caracteres).",
-                    ephemeral=True
-                )
-                return
-
-            save_pending_end(
-                user_id=user_id,
-                username=interaction.user.display_name,
-                fecha=local_date_str(),
-                cantidad=cantidad_int,
-                channel_id=interaction.channel.id if interaction.channel else 0,
-                ubicacion=ubicacion_txt,
-            )
-
-            set_cooldown("end_aportada", user_id, COOLDOWN_SECONDS)
-
-            await interaction.followup.send(
-                "📸 **Paso 2/2:** ahora sube **una imagen** como evidencia.\n"
-                f"📍 Ubicación registrada: `{ubicacion_txt[:120]}`\n"
-                f"⏳ Tienes `{END_UPLOAD_TIMEOUT_SECONDS}` segundos.\n"
-                "✅ Staff verá la imagen **y** dónde la dejaste.\n"
-                "⚠️ Solo lo aprobado contará en el top público.\n"
-                "💡 Puedes añadir un comentario junto a la imagen si quieres.",
-                ephemeral=True
-            )
-
-        except Exception as e:
-            print(f"❌ Error en EndAportadoModal.on_submit: {e}")
-            try:
-                await interaction.followup.send(
-                    "❌ Ocurrió un error al iniciar el registro de End aportada.",
-                    ephemeral=True
-                )
-            except Exception:
-                pass
-
-# ===============================
-# MODAL RECHAZO STAFF
-# ===============================
 class RejectReasonModal(discord.ui.Modal, title="Rechazar solicitud"):
     reason = discord.ui.TextInput(
-        label="Motivo de rechazo",
+        label="Motivo (lo verá el miembro)",
         style=discord.TextStyle.paragraph,
-        required=True,
         max_length=500,
-        placeholder="Escribe el motivo del rechazo..."
+        placeholder="Ej: en la captura no se ve la cantidad",
     )
 
     def __init__(self, review_message_id: int):
@@ -5048,150 +4716,34 @@ class RejectReasonModal(discord.ui.Modal, title="Rechazar solicitud"):
         self.review_message_id = review_message_id
 
     async def on_submit(self, interaction: discord.Interaction):
-        try:
-            if not isinstance(interaction.user, discord.Member):
-                await interaction.response.send_message("❌ No se pudo validar tu permiso.", ephemeral=True)
-                return
-
-            if not is_staff_member(interaction.user):
-                await interaction.response.send_message(
-                    "❌ Solo el staff puede rechazar solicitudes.",
-                    ephemeral=True
-                )
-                return
-
-            request_row = get_request_by_review_message_id(self.review_message_id)
-            if not request_row:
-                await interaction.response.send_message(
-                    "❌ No se encontró la solicitud asociada a este mensaje.",
-                    ephemeral=True
-                )
-                return
-
-            if request_row["status"] != "pending":
-                await interaction.response.send_message(
-                    f"⚠️ Esta solicitud ya fue revisada anteriormente (`{request_row['status']}`).",
-                    ephemeral=True
-                )
-                return
-
-            reviewed_at = local_datetime_str()
-            reviewed_by = interaction.user.id
-            motivo = str(self.reason.value).strip()
-
-            cursor.execute("""
-                UPDATE end_requests
-                SET status = 'rejected',
-                    rejection_reason = ?,
-                    reviewed_by = ?,
-                    reviewed_at = ?
-                WHERE id = ? AND status = 'pending'
-            """, (motivo, reviewed_by, reviewed_at, request_row["id"]))
-
-            if cursor.rowcount == 0:
-                db.commit()
-                await interaction.response.send_message(
-                    "⚠️ Esta solicitud ya no estaba pendiente.",
-                    ephemeral=True
-                )
-                return
-
-            db.commit()
-
-            updated_row = get_request_by_id(request_row["id"])
-            embed = construir_embed_revision(
-                updated_row,
-                reviewer_name=interaction.user.display_name
+        row = await solicitud_revisable(interaction, self.review_message_id)
+        if row:
+            motivo = self.reason.value.strip()
+            await cerrar_solicitud(
+                interaction, row, "rejected",
+                f"❌ Tu solicitud #{row['id']} de **{row['cantidad']}** shulkers de End fue rechazada: {motivo}", motivo,
             )
 
-            await interaction.response.edit_message(
-                embed=embed,
-                view=EndReviewView(disabled=True)
-            )
-
-            try:
-                usuario = await bot.fetch_user(request_row["user_id"])
-                await usuario.send(
-                    f"❌ Tu solicitud de **End aportada** por `{request_row['cantidad']}` fue **rechazada** por el staff.\n"
-                    f"📝 Motivo: {motivo}"
-                )
-            except Exception:
-                pass
-
-            await log_staff_action(
-                action="end_request_rejected",
-                request_id=request_row["id"],
-                target_user_id=request_row["user_id"],
-                target_username=request_row["username"],
-                actor_user_id=interaction.user.id,
-                actor_username=interaction.user.display_name,
-                amount=request_row["cantidad"],
-                reason=motivo
-            )
-
-            print(f"❌ Solicitud END #{request_row['id']} rechazada por {interaction.user}")
-
-        except Exception as e:
-            print(f"❌ Error en RejectReasonModal.on_submit: {e}")
-            if not interaction.response.is_done():
-                await interaction.response.send_message(
-                    "❌ Ocurrió un error al rechazar la solicitud.",
-                    ephemeral=True
-                )
 
 # ===============================
-# BOTÓN SHULKER (AHORA CON MENÚ)
+# BOTONES DE REGISTRO
 # ===============================
 class ShulkerButton(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
 
-    @discord.ui.button(
-        label="Registrar Shulker",
-        style=discord.ButtonStyle.green,
-        emoji="📦",
-        custom_id="registrar_shulker_btn_v2"
-    )
+    @discord.ui.button(label="Registrar Shulker", style=discord.ButtonStyle.primary, emoji="📦", custom_id="registrar_shulker_btn_v2")
     async def registrar(self, interaction: discord.Interaction, button: discord.ui.Button):
-        try:
-            await interaction.response.send_message(
-                "📦 **¿Dónde quieres registrar las shulkers?**",
-                view=DestinoView(),
-                ephemeral=True
-            )
-            print(f"✅ Botón pulsado por {interaction.user}")
-        except Exception as e:
-            print(f"❌ Error al abrir menú: {e}")
-            if not interaction.response.is_done():
-                await interaction.response.send_message(
-                    "❌ No se pudo abrir el menú.",
-                    ephemeral=True
-                )
+        await interaction.response.send_modal(ShulkerModal())
 
-# ===============================
-# BOTÓN END APORTADA
-# ===============================
+
 class EndAportadoButton(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
 
-    @discord.ui.button(
-        label="Registrar End Aportada",
-        style=discord.ButtonStyle.blurple,
-        emoji="🪨",
-        custom_id="registrar_end_aportada_btn_v2"
-    )
+    @discord.ui.button(label="Registrar End Aportada", style=discord.ButtonStyle.primary, emoji="🪨", custom_id="registrar_end_aportada_btn_v2")
     async def registrar(self, interaction: discord.Interaction, button: discord.ui.Button):
-        try:
-            await interaction.response.send_modal(EndAportadoModal())
-            print(f"✅ Botón End Aportada pulsado por {interaction.user}")
-        except Exception as e:
-            print(f"❌ Error al abrir modal End Aportada: {e}")
-            if not interaction.response.is_done():
-                await interaction.response.send_message(
-                    "❌ No se pudo abrir el formulario.",
-                    ephemeral=True
-                )
+        await interaction.response.send_modal(EndAportadoModal())
 
 # ===============================
 # PANEL DE ESTADÍSTICAS PERSONALES
@@ -5201,8 +4753,9 @@ class StatsPanelView(discord.ui.View):
         super().__init__(timeout=None)
 
     @discord.ui.button(
-        label="🎯estadisticas📊",
-        style=discord.ButtonStyle.secondary,
+        label="Ver mi progreso",
+        emoji="📊",
+        style=discord.ButtonStyle.primary,
         custom_id="panel_estadisticas_personales_v1"
     )
     async def mostrar_estadisticas(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -5217,198 +4770,36 @@ class StatsPanelView(discord.ui.View):
                     ephemeral=True
                 )
 
-# ===============================
-# VIEW DE REVISIÓN STAFF
-# ===============================
 class EndReviewView(discord.ui.View):
-    def __init__(self, disabled: bool = False):
+    def __init__(self):
         super().__init__(timeout=None)
-        for item in self.children:
-            item.disabled = disabled
 
-    @discord.ui.button(
-        label="Aprobar",
-        style=discord.ButtonStyle.green,
-        emoji="✅",
-        custom_id="end_review_approve_v2"
-    )
+    @discord.ui.button(label="Aprobar", style=discord.ButtonStyle.green, emoji="✅", custom_id="end_review_approve_v2")
     async def approve(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self.handle_approve(interaction)
+        row = await solicitud_revisable(interaction, interaction.message.id)
+        if not row:
+            return
+        cantidad = int(row["cantidad"])
+        if not await cerrar_solicitud(
+            interaction, row, "approved",
+            f"✅ Tu solicitud #{row['id']} de **{cantidad}** shulkers de End fue aprobada. ¡Gracias por aportar!",
+        ):
+            return
+        log_contabilidad(
+            "end_aportada_aprobada", cantidad, user_id=row["user_id"], username=row["username"],
+            ref=f"request#{row['id']}", nota=f"fecha={row['fecha']}", actor_id=interaction.user.id,
+        )
+        await interaction.followup.send(
+            f"📦 ¿Sumar estas **{cantidad}** shulkers (solicitud #{row['id']}) al **stock del almacén**?",
+            view=StockAsignarView(cantidad=cantidad, request_id=row["id"]), ephemeral=True,
+        )
+        await otorgar_pa_end(interaction.guild, row["user_id"], row["username"])
+        await actualizar_rankings_end()
 
-    @discord.ui.button(
-        label="Rechazar",
-        style=discord.ButtonStyle.red,
-        emoji="❌",
-        custom_id="end_review_reject_v2"
-    )
+    @discord.ui.button(label="Rechazar", style=discord.ButtonStyle.red, emoji="❌", custom_id="end_review_reject_v2")
     async def reject(self, interaction: discord.Interaction, button: discord.ui.Button):
-        try:
-            if not isinstance(interaction.user, discord.Member):
-                await interaction.response.send_message("❌ No se pudo validar tu permiso.", ephemeral=True)
-                return
-
-            if not is_staff_member(interaction.user):
-                await interaction.response.send_message(
-                    "❌ Solo el staff puede rechazar solicitudes.",
-                    ephemeral=True
-                )
-                return
-
-            request_row = get_request_by_review_message_id(interaction.message.id)
-            if not request_row:
-                await interaction.response.send_message(
-                    "❌ No se encontró la solicitud asociada a este mensaje.",
-                    ephemeral=True
-                )
-                return
-
-            if request_row["status"] != "pending":
-                await interaction.response.send_message(
-                    f"⚠️ Esta solicitud ya fue revisada anteriormente (`{request_row['status']}`).",
-                    ephemeral=True
-                )
-                return
-
+        if await solicitud_revisable(interaction, interaction.message.id):
             await interaction.response.send_modal(RejectReasonModal(interaction.message.id))
-        except Exception as e:
-            print(f"❌ Error al abrir modal de rechazo: {e}")
-            if not interaction.response.is_done():
-                await interaction.response.send_message(
-                    "❌ No se pudo abrir el formulario de rechazo.",
-                    ephemeral=True
-                )
-
-    async def handle_approve(self, interaction: discord.Interaction):
-        try:
-            if not isinstance(interaction.user, discord.Member):
-                await interaction.response.send_message("❌ No se pudo validar tu permiso.", ephemeral=True)
-                return
-
-            if not is_staff_member(interaction.user):
-                await interaction.response.send_message(
-                    "❌ Solo el staff puede aprobar solicitudes.",
-                    ephemeral=True
-                )
-                return
-
-            request_row = get_request_by_review_message_id(interaction.message.id)
-            if not request_row:
-                await interaction.response.send_message(
-                    "❌ No se encontró la solicitud asociada a este mensaje.",
-                    ephemeral=True
-                )
-                return
-
-            request_id = request_row["id"]
-            status_actual = request_row["status"]
-
-            if status_actual != "pending":
-                await interaction.response.send_message(
-                    f"⚠️ Esta solicitud ya fue revisada anteriormente (`{status_actual}`).",
-                    ephemeral=True
-                )
-                return
-
-            reviewed_at = local_datetime_str()
-            reviewed_by = interaction.user.id
-
-            cursor.execute("""
-                UPDATE end_requests
-                SET status = 'approved',
-                    rejection_reason = NULL,
-                    reviewed_by = ?,
-                    reviewed_at = ?
-                WHERE id = ? AND status = 'pending'
-            """, (reviewed_by, reviewed_at, request_id))
-
-            if cursor.rowcount == 0:
-                db.commit()
-                await interaction.response.send_message(
-                    "⚠️ Esta solicitud ya no estaba pendiente.",
-                    ephemeral=True
-                )
-                return
-
-            cursor.execute("""
-                INSERT INTO end_aportado (user_id, username, fecha, total)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(user_id, fecha)
-                DO UPDATE SET
-                    total = total + excluded.total,
-                    username = excluded.username
-            """, (
-                request_row["user_id"],
-                request_row["username"],
-                request_row["fecha"],
-                request_row["cantidad"]
-            ))
-
-            db.commit()
-            asyncio.create_task(otorgar_pa_end(interaction.guild, int(request_row["user_id"]), request_row["username"]))
-
-            log_contabilidad(
-                "end_aportada_aprobada",
-                int(request_row["cantidad"] or 0),
-                user_id=int(request_row["user_id"]),
-                username=request_row["username"],
-                ref=f"request#{request_id}",
-                nota=f"fecha={request_row['fecha']}",
-                actor_id=reviewed_by,
-            )
-
-            updated_row = get_request_by_id(request_id)
-            embed = construir_embed_revision(
-                updated_row,
-                reviewer_name=interaction.user.display_name
-            )
-
-            await interaction.response.edit_message(
-                embed=embed,
-                view=EndReviewView(disabled=True)
-            )
-
-            try:
-                usuario = await bot.fetch_user(request_row["user_id"])
-                await usuario.send(
-                    f"✅ Tu solicitud de **End aportada** por `{request_row['cantidad']}` fue **aprobada**."
-                )
-            except Exception:
-                pass
-
-            await log_staff_action(
-                action="end_request_approved",
-                request_id=request_id,
-                target_user_id=request_row["user_id"],
-                target_username=request_row["username"],
-                actor_user_id=interaction.user.id,
-                actor_username=interaction.user.display_name,
-                amount=request_row["cantidad"],
-                reason=None
-            )
-
-            await actualizar_rankings_end()
-            print(f"✅ Solicitud END #{request_id} aprobada por {interaction.user}")
-
-            # Ofrecer sumar al stock del almacén
-            try:
-                cant = int(request_row["cantidad"] or 0)
-                if cant > 0:
-                    await interaction.followup.send(
-                        f"📦 Solicitud `#{request_id}` aprobada (`{cant}` shulkers).\n"
-                        f"¿Sumar esta End al **stock del almacén**?",
-                        view=StockAsignarView(cantidad=cant, request_id=request_id),
-                        ephemeral=True
-                    )
-            except Exception as e:
-                print(f"⚠️ No se pudo ofrecer asignación de stock: {e}")
-
-        except Exception as e:
-            print(f"❌ Error en EndReviewView.handle_approve: {e}")
-            if not interaction.response.is_done():
-                await interaction.response.send_message(
-                    "❌ Ocurrió un error al aprobar la solicitud.",
-                    ephemeral=True
-                )
 
 
 class StockAsignarView(discord.ui.View):
@@ -5421,39 +4812,27 @@ class StockAsignarView(discord.ui.View):
 
     async def _asignar(self, interaction: discord.Interaction, destino: str | None):
         if not isinstance(interaction.user, discord.Member) or not is_staff_member(interaction.user):
-            await interaction.response.send_message(
-                "❌ Solo staff puede asignar stock.",
-                ephemeral=True
-            )
+            await aviso_breve(interaction, "🔒 Solo el staff puede asignar stock.")
             return
-
+        if self.is_finished():  # doble clic: ya se sumó
+            await interaction.response.defer()
+            return
+        self.stop()
         if destino is None:
-            await interaction.response.edit_message(
-                content=f"ℹ️ No se sumó al almacén la solicitud `#{self.request_id}`.",
-                view=None
+            texto = f"ℹ️ La solicitud #{self.request_id} no se sumó al almacén."
+        else:
+            nuevo = add_stock_shulkers(
+                destino, self.cantidad, user_id=interaction.user.id, username=interaction.user.display_name,
+                ref=f"request#{self.request_id}", nota="staff_asigno_stock_post_aprobacion", actor_id=interaction.user.id,
             )
-            return
-
-        nuevo = add_stock_shulkers(
-            destino,
-            self.cantidad,
-            user_id=interaction.user.id,
-            username=interaction.user.display_name,
-            ref=f"request#{self.request_id}",
-            nota="staff_asigno_stock_post_aprobacion",
-            actor_id=interaction.user.id,
-        )
-        nombre = "Isla Principal" if destino == "principal" else "Isla Secundaria"
-        pv, resto = shulkers_a_pv_y_shulkers(nuevo)
-        await interaction.response.edit_message(
-            content=(
-                f"✅ `+{self.cantidad}` shulkers al stock de **{nombre}** "
-                f"(req `#{self.request_id}`).\n"
-                f"📦 Stock actual: `{nuevo}` shulkers (`{pv}` PVs + `{resto}`)."
-            ),
-            view=None
-        )
-        await actualizar_panel_stock()
+            pv, resto = shulkers_a_pv_y_shulkers(nuevo)
+            texto = (
+                f"✅ **+{self.cantidad}** shulkers al stock de **{DESTINOS_SHULKER[destino][1]}** (solicitud #{self.request_id})\n"
+                f"📦 Ahora hay **{nuevo}** shulkers (`{pv}` PVs + `{resto}`)"
+            )
+        await interaction.response.edit_message(content=texto + PIE_AVISO, view=None, delete_after=SEGUNDOS_AVISO)
+        if destino:
+            await actualizar_panel_stock()
 
     @discord.ui.button(label="→ Principal", style=discord.ButtonStyle.success, emoji="🏝️")
     async def a_principal(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -5471,235 +4850,28 @@ class StockAsignarView(discord.ui.View):
 # RESTRICCIÓN DEL CANAL END APORTADA
 # ===============================
 async def manejar_restriccion_canal_end_aportada(message: discord.Message) -> bool:
-    """
-    Devuelve True si el mensaje fue consumido por esta lógica.
-    """
-    try:
-        if message.channel.id != END_APORTE_FORM_CHANNEL_ID:
-            return False
-
-        if isinstance(message.author, discord.Member) and is_staff_member(message.author):
-            if message.content.startswith("!"):
-                return False
-
-        pendiente = get_pending_end(message.author.id)
-
-        # Si el usuario tiene registro pendiente, dejamos que pase al flujo de evidencia
-        if pendiente:
-            consumido = await manejar_subida_pendiente_end(message)
-            return consumido
-
-        # Si NO tiene pendiente, en este canal no debe escribir ni subir archivos
-        try:
-            await message.delete()
-        except Exception:
-            pass
-
-        if message.attachments:
-            await message.channel.send(
-                f"{message.author.mention} ❌ Primero debes pulsar el botón **Registrar End Aportada**, "
-                f"completar cantidad + ubicación y recién después subir la imagen.",
-                delete_after=10
-            )
-        else:
-            await message.channel.send(
-                f"{message.author.mention} 🚫 Usa el botón **Registrar End Aportada** "
-                f"(cantidad + dónde la dejaste) y luego sube la imagen de evidencia.",
-                delete_after=10
-            )
-
-        return True
-    except Exception as e:
-        print(f"❌ Error en manejar_restriccion_canal_end_aportada: {e}")
+    """En #aportar-end todo va por el formulario: borra lo que se escriba. True si consumió el mensaje."""
+    if message.channel.id != END_APORTE_FORM_CHANNEL_ID:
         return False
-
-# ===============================
-# CAPTURA DE IMAGEN PARA END APORTADA
-# ===============================
-async def manejar_subida_pendiente_end(message: discord.Message) -> bool:
+    if message.content.startswith("!") and isinstance(message.author, discord.Member) and is_staff_member(message.author):
+        return False
     try:
-        pendiente = get_pending_end(message.author.id)
-        if not pendiente:
-            return False
-
-        if message.content.startswith("!") and not message.attachments:
-            return False
-
-        canal_esperado = int(pendiente["channel_id"])
-
-        if canal_esperado and message.channel.id != canal_esperado:
-            return False
-
-        if not message.attachments:
-            try:
-                await message.delete()
-            except Exception:
-                pass
-
-            await message.channel.send(
-                f"{message.author.mention} 📸 Aún estoy esperando tu **imagen de evidencia** para completar el registro de End aportada.",
-                delete_after=10
-            )
-            return True
-
-        imagen = None
-        for attachment in message.attachments:
-            if attachment.content_type and attachment.content_type.startswith("image"):
-                imagen = attachment
-                break
-
-        if not imagen:
-            try:
-                await message.delete()
-            except Exception:
-                pass
-
-            await message.channel.send(
-                f"{message.author.mention} ❌ Debes subir **una imagen válida** como evidencia.",
-                delete_after=10
-            )
-            return True
-
-        review_channel = bot.get_channel(END_APORTE_REVIEW_CHANNEL_ID)
-        if not review_channel:
-            await message.channel.send(
-                f"{message.author.mention} ❌ No se encontró el canal privado de revisión del staff.",
-                delete_after=10
-            )
-            return True
-
-        file_bytes = await imagen.read()
-        discord_file = discord.File(
-            fp=io.BytesIO(file_bytes),
-            filename=imagen.filename or "evidencia.png"
-        )
-
-        temp_embed = discord.Embed(
-            title="🪨 Evidencia recibida",
-            description="Archivo reenviado para revisión interna.",
-            color=discord.Color.orange(),
-            timestamp=utc_now()
-        )
-
-        staff_evidence_msg = await review_channel.send(
-            content=f"📥 Evidencia enviada por <@{message.author.id}>",
-            file=discord_file,
-            embed=temp_embed
-        )
-
-        if not staff_evidence_msg.attachments:
-            await message.channel.send(
-                f"{message.author.mention} ❌ No se pudo reenviar la imagen al canal de staff.",
-                delete_after=10
-            )
-            return True
-
-        staff_image_url = staff_evidence_msg.attachments[0].url
-
-        # Ubicación del modal + comentario opcional junto a la imagen
-        try:
-            ubicacion_base = (pendiente["ubicacion"] or "").strip()
-        except (KeyError, IndexError, TypeError):
-            ubicacion_base = ""
-        comentario_extra = (message.content or "").strip()
-        if comentario_extra.startswith("!"):
-            comentario_extra = ""
-        if ubicacion_base and comentario_extra:
-            ubicacion_final = f"{ubicacion_base}\n💬 Nota: {comentario_extra}"[:500]
-        elif comentario_extra:
-            ubicacion_final = comentario_extra[:500]
-        else:
-            ubicacion_final = ubicacion_base[:500]
-
-        cursor.execute("""
-            INSERT INTO end_requests (
-                user_id, username, fecha, cantidad, image_url, status, created_at, ubicacion
-            )
-            VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)
-        """, (
-            message.author.id,
-            pendiente["username"],
-            pendiente["fecha"],
-            pendiente["cantidad"],
-            staff_image_url,
-            local_datetime_str(),
-            ubicacion_final,
-        ))
-        db.commit()
-
-        request_id = cursor.lastrowid
-        request_row = get_request_by_id(request_id)
-
-        embed = construir_embed_revision(request_row)
-
-        review_msg = await review_channel.send(
-            embed=embed,
-            view=EndReviewView()
-        )
-
-        cursor.execute("""
-            UPDATE end_requests
-            SET review_message_id = ?
-            WHERE id = ?
-        """, (review_msg.id, request_id))
-        db.commit()
-
-        clear_pending_end(message.author.id)
-
+        await message.delete()
         await message.channel.send(
-            f"{message.author.mention} ✅ Tu evidencia fue enviada al **staff** para revisión.\n"
-            f"🆔 Solicitud: `#{request_id}`\n"
-            f"⏳ Tu imagen se borrará en {PUBLIC_EVIDENCE_DELETE_SECONDS} segundos.",
-            delete_after=10
+            f"{message.author.mention} Pulsa **Registrar End Aportada**: la captura se sube dentro del formulario.",
+            delete_after=10,
         )
+    except discord.HTTPException as e:
+        print(f"⚠️ No pude limpiar #aportar-end: {e}")
+    return True
 
-        try:
-            ubi_dm = ubicacion_final[:200] if ubicacion_final else "—"
-            await message.author.send(
-                f"✅ Tu solicitud de **End aportada** fue registrada correctamente.\n"
-                f"🆔 Solicitud: `#{request_id}`\n"
-                f"📦 Cantidad: `{pendiente['cantidad']}` end aportada\n"
-                f"📍 Ubicación: {ubi_dm}\n"
-                f"📅 Fecha: `{pendiente['fecha']}`\n"
-                "⏳ Ahora está pendiente de revisión del staff."
-            )
-        except Exception:
-            pass
-
-        try:
-            await message.delete(delay=PUBLIC_EVIDENCE_DELETE_SECONDS)
-        except Exception:
-            pass
-
-        await log_staff_action(
-            action="end_request_created",
-            request_id=request_id,
-            target_user_id=message.author.id,
-            target_username=pendiente["username"],
-            actor_user_id=message.author.id,
-            actor_username=pendiente["username"],
-            amount=pendiente["cantidad"],
-            reason=None
-        )
-
-        print(f"✅ Solicitud END #{request_id} creada por {message.author}")
-        return True
-
-    except Exception as e:
-        print(f"❌ Error en manejar_subida_pendiente_end: {e}")
-        return False
 
 @bot.event
 async def on_message(message: discord.Message):
     if message.author.bot:
         return
 
-    consumido_restriccion = await manejar_restriccion_canal_end_aportada(message)
-    if consumido_restriccion:
-        return
-
-    consumido = await manejar_subida_pendiente_end(message)
-    if consumido:
+    if await manejar_restriccion_canal_end_aportada(message):
         return
 
     await bot.process_commands(message)
@@ -7402,6 +6574,8 @@ async def analizar_repetidos(guild: discord.Guild, limite: int = 300) -> dict[di
                 if msg.components or msg.content == "Cargando...":
                     borrar.append(msg)  # panel viejo que el bot ya no usa
                     continue
+                if msg.attachments:
+                    continue  # el texto puede repetirse, la captura no (evidencias de End)
                 firma = _firma_mensaje(msg)
                 if firma in vistos:
                     borrar.append(msg)  # copia exacta de uno más nuevo
@@ -7678,7 +6852,6 @@ async def on_ready():
     print("✅ BOT VERSION CON EVENTOS + 2 ISLAS CARGADA")
 
     cleanup_expired_cooldowns()
-    cleanup_expired_pending_end()
     asegurar_base_progreso_si_falta()
 
     if not ranking_automatico.is_running():
