@@ -686,12 +686,6 @@ def total_shulkers_all_time() -> int:
     row = cursor.fetchone()
     return int(row["total"] or 0)
 
-def total_shulkers_today() -> int:
-    hoy = local_date_str()
-    cursor.execute("SELECT COALESCE(SUM(total), 0) AS total FROM shulker WHERE fecha = ?", (hoy,))
-    row = cursor.fetchone()
-    return int(row["total"] or 0)
-
 def total_evento_shulkers() -> int:
     cursor.execute(
         "SELECT COALESCE(SUM(total), 0) AS total FROM shulker_evento WHERE fecha >= ?",
@@ -796,15 +790,6 @@ def cargar_config_evento():
 
 def total_secundaria_all_time() -> int:
     cursor.execute("SELECT COALESCE(SUM(total), 0) AS total FROM shulker_secundaria")
-    row = cursor.fetchone()
-    return int(row["total"] or 0)
-
-def total_secundaria_today() -> int:
-    hoy = local_date_str()
-    cursor.execute(
-        "SELECT COALESCE(SUM(total), 0) AS total FROM shulker_secundaria WHERE fecha = ?",
-        (hoy,)
-    )
     row = cursor.fetchone()
     return int(row["total"] or 0)
 
@@ -3153,51 +3138,6 @@ async def eliminar_mensaje_fijo_si_existe(channel: discord.TextChannel, tipo: st
     db.commit()
 
 
-async def recrear_mensajes_fijos_ordenados(channel: discord.TextChannel, tipos: list[str]):
-    async with _turno_mensajes_fijos:
-        existentes = []
-
-        for tipo in tipos:
-            cursor.execute("SELECT message_id FROM mensajes_fijos WHERE tipo = ?", (tipo,))
-            row = cursor.fetchone()
-            msg = None
-            if row:
-                try:
-                    msg = await channel.fetch_message(row["message_id"])
-                except discord.NotFound:
-                    msg = None
-            existentes.append((tipo, msg))
-
-        ids_existentes = [msg.id for _, msg in existentes if msg is not None]
-        orden_correcto = len(ids_existentes) == len(tipos) and ids_existentes == sorted(ids_existentes)
-
-        if orden_correcto:
-            return {tipo: msg for tipo, msg in existentes if msg is not None}
-
-        print(f"🔁 Reordenando mensajes fijos en {channel.name}: {', '.join(tipos)}")
-
-        for tipo, msg in existentes:
-            if msg is not None:
-                try:
-                    await msg.delete()
-                except Exception:
-                    pass
-            cursor.execute("DELETE FROM mensajes_fijos WHERE tipo = ?", (tipo,))
-
-        db.commit()
-
-        nuevos = {}
-        for tipo in tipos:
-            nuevo = await channel.send("Cargando...")
-            cursor.execute(
-                "INSERT OR REPLACE INTO mensajes_fijos (tipo, message_id) VALUES (?, ?)",
-                (tipo, nuevo.id)
-            )
-            nuevos[tipo] = nuevo
-
-        db.commit()
-        return nuevos
-
 async def limpiar_mensajes_duplicados_por_titulo(
     channel: discord.TextChannel,
     titulos_objetivo: list[str],
@@ -3440,137 +3380,81 @@ def asegurar_base_progreso_si_falta():
         print(f"✅ Base progreso Secundaria creada: {DEFAULT_BASE_LEVEL_SECUNDARIA:,}")
 
 
-def _calcular_progreso_isla(base_level: int, base_shulkers: int, total_sh: int, hoy_sh: int):
+def _calcular_progreso_isla(base_level: int, base_shulkers: int, total_sh: int) -> dict:
     nuevos_sh = max(0, total_sh - base_shulkers)
-    niveles_ganados = nuevos_sh * LEVELS_PER_SHULKER
-    nivel_estimado = base_level + niveles_ganados
-    faltan_meta = max(0, TARGET_NEXT_LEVEL - nivel_estimado)
-    shulkers_meta = (faltan_meta + LEVELS_PER_SHULKER - 1) // LEVELS_PER_SHULKER if LEVELS_PER_SHULKER > 0 else 0
-    pv_meta, sh_meta = shulkers_a_pv_y_shulkers(shulkers_meta)
-    faltan_diario = max(0, DAILY_SHULKER_GOAL - hoy_sh)
-    pct_meta = (nivel_estimado / TARGET_NEXT_LEVEL) * 100 if TARGET_NEXT_LEVEL else 0
-    pct_dia = (hoy_sh / DAILY_SHULKER_GOAL) * 100 if DAILY_SHULKER_GOAL else 0
-    return {
-        "nuevos_sh": nuevos_sh,
-        "niveles_ganados": niveles_ganados,
-        "nivel_estimado": nivel_estimado,
-        "pv_meta": pv_meta,
-        "sh_meta": sh_meta,
-        "faltan_diario": faltan_diario,
-        "pct_meta": pct_meta,
-        "pct_dia": pct_dia,
-        "bar_meta": barra_meta(nivel_estimado, TARGET_NEXT_LEVEL, largo=20),
-        "bar_dia": barra_meta(hoy_sh, DAILY_SHULKER_GOAL, largo=20),
-        "hoy_sh": hoy_sh,
-    }
+    return {"nuevos_sh": nuevos_sh, "nivel_estimado": base_level + nuevos_sh * LEVELS_PER_SHULKER}
 
 
-def _embed_progreso_isla(
-    titulo: str,
-    color: discord.Color,
-    base_level: int,
-    base_date: str,
-    datos: dict,
-):
-    embed = discord.Embed(
-        title=titulo,
+def shulkers_hasta(nivel: int, meta: int) -> int:
+    """Shulkers que faltan para llegar a ese nivel, redondeando hacia arriba."""
+    return max(0, -(-(meta - nivel) // LEVELS_PER_SHULKER))
+
+
+PASO_HITO = 10_000_000
+
+
+def construir_embed_isla(destino: str) -> discord.Embed:
+    emoji, nombre, tabla = DESTINOS_SHULKER[destino]
+    sufijo, color = ("", 0x3498DB) if destino == "principal" else ("_secundaria", 0x2ECC71)
+    dia = today_local()
+    cursor.execute(
+        f"SELECT COALESCE(SUM(total), 0), COALESCE(SUM(CASE WHEN fecha = ? THEN total END), 0), "
+        f"COALESCE(SUM(CASE WHEN fecha >= ? AND fecha < ? THEN total END), 0) FROM {tabla}",
+        (str(dia), str(dia - timedelta(days=7)), str(dia)),
+    )
+    total, hoy, semana = cursor.fetchone()
+    base = int(get_progress_value(f"base_level{sufijo}", "0") or 0)
+    nivel = _calcular_progreso_isla(base, int(get_progress_value(f"base_shulkers{sufijo}", "0") or 0), total)["nivel_estimado"]
+
+    e = discord.Embed(
+        title=f"{emoji} {nombre}",
+        description=f"## {nivel:,}\nniveles" + (f" · **+{hoy * LEVELS_PER_SHULKER:,}** hoy" if hoy else ""),
         color=color,
-        timestamp=utc_now()
     )
-    embed.add_field(
-        name="🔹 NIVEL ACTUAL",
-        value=f"**{datos['nivel_estimado']:,}**",
-        inline=False
+    e.add_field(
+        name="📦 Hoy",
+        value=f"**{hoy}** de {DAILY_SHULKER_GOAL} shulkers{' ✅' if hoy >= DAILY_SHULKER_GOAL else ''}\n"
+              f"{barra_progreso(hoy, DAILY_SHULKER_GOAL, largo=10)} {hoy / DAILY_SHULKER_GOAL:.0%}",
+        inline=True,
     )
-    embed.add_field(
-        name="📦 META DIARIA",
-        value=(
-            f"`{datos['hoy_sh']:,} / {DAILY_SHULKER_GOAL:,} shulkers`\n"
-            f"`{datos['bar_dia']}` `{datos['pct_dia']:.1f}%`\n"
-            f"Faltan: `{datos['faltan_diario']:,}`"
-        ),
-        inline=False
-    )
-    embed.add_field(
-        name="🏆 PRÓXIMA META GLOBAL",
-        value=(
-            f"`{datos['nivel_estimado']:,} / {TARGET_NEXT_LEVEL:,}`\n"
-            f"`{datos['bar_meta']}` `{datos['pct_meta']:.1f}%`\n"
-            f"Faltan: `{datos['pv_meta']}` PVS + `{datos['sh_meta']}` SHULKERS"
-        ),
-        inline=False
-    )
-    embed.set_footer(
-        text=f"Base exacta: {base_level:,} | Desde: {base_date or 'sin calibrar'} | {footer_hora_local()}"
-    )
-    return embed
+    if not base:  # sin el nivel real, los porcentajes no significan nada
+        e.description += "\n-# ⚠️ Falta calibrar: el staff debe poner el nivel real del juego"
+        e.set_footer(text=f"ENDCORE TEAM · {footer_hora_local()}")
+        return e
+
+    hito = (nivel // PASO_HITO + 1) * PASO_HITO
+    if hito < TARGET_NEXT_LEVEL:
+        e.add_field(name=f"🎯 Próximo hito · {format_number(hito)}", value=f"Faltan **{shulkers_hasta(nivel, hito)}** shulkers", inline=True)
+    faltan = shulkers_hasta(nivel, TARGET_NEXT_LEVEL)
+    if faltan:
+        pv, resto = shulkers_a_pv_y_shulkers(faltan)
+        meta = f"{barra_progreso(nivel, TARGET_NEXT_LEVEL)} {nivel / TARGET_NEXT_LEVEL:.1%}\nFaltan **{pv}** PVs + **{resto}** shulkers"
+        if semana:
+            dias = -(-faltan * 7 // semana)
+            meta += (
+                f"\n⏱️ Al ritmo de los últimos 7 días (**{max(1, round(semana / 7))}** al día) llegan en unos **{dias}** días: "
+                f"{discord_ts(dia + timedelta(days=dias), 'D')}"
+            )
+    else:
+        meta = "🎉 **¡Meta alcanzada!**"
+    e.add_field(name=f"🏆 Meta · {format_number(TARGET_NEXT_LEVEL)}", value=meta, inline=False)
+    calibrado = get_progress_value(f"base_date{sufijo}", "")
+    calibrado = f"calibrado el {date.fromisoformat(calibrado):%d/%m/%Y} · " if calibrado else ""
+    e.set_footer(text=f"ENDCORE TEAM · {calibrado}{footer_hora_local()}")
+    return e
 
 
 async def actualizar_panel_progreso():
     try:
-        if not PROGRESS_CHANNEL_ID:
-            return
-
         channel = bot.get_channel(PROGRESS_CHANNEL_ID)
         if not channel:
             print("⚠️ No se encontró PROGRESS_CHANNEL_ID")
             return
-
-        # —— Isla Principal ——
-        base_level_p = int(get_progress_value("base_level", "0") or 0)
-        base_shulkers_p = int(get_progress_value("base_shulkers", "0") or 0)
-        base_date_p = get_progress_value("base_date", "")
-        datos_p = _calcular_progreso_isla(
-            base_level_p,
-            base_shulkers_p,
-            total_shulkers_all_time(),
-            total_shulkers_today(),
-        )
-        embed_p = _embed_progreso_isla(
-            "🏝️ ISLA PRINCIPAL — PROGRESO",
-            discord.Color.dark_teal(),
-            base_level_p,
-            base_date_p,
-            datos_p,
-        )
-
-        # —— Isla Secundaria ——
-        base_level_s = int(get_progress_value("base_level_secundaria", "0") or 0)
-        base_shulkers_s = int(get_progress_value("base_shulkers_secundaria", "0") or 0)
-        base_date_s = get_progress_value("base_date_secundaria", "")
-        datos_s = _calcular_progreso_isla(
-            base_level_s,
-            base_shulkers_s,
-            total_secundaria_all_time(),
-            total_secundaria_today(),
-        )
-        embed_s = _embed_progreso_isla(
-            "🌿 ISLA SECUNDARIA — PROGRESO",
-            discord.Color.teal(),
-            base_level_s,
-            base_date_s,
-            datos_s,
-        )
-
-        mensajes = await recrear_mensajes_fijos_ordenados(channel, [
-            "panel_progreso_principal",
-            "panel_progreso_secundaria",
-        ])
-        await mensajes["panel_progreso_principal"].edit(content=None, embed=embed_p)
-        await mensajes["panel_progreso_secundaria"].edit(content=None, embed=embed_s)
-
-        # Limpia el panel viejo de una sola isla si existía
-        await eliminar_mensaje_fijo_si_existe(channel, "panel_progreso")
-
-        await limpiar_mensajes_duplicados_por_titulo(
-            channel,
-            [embed_p.title, embed_s.title],
-            keep_message_ids=[
-                mensajes["panel_progreso_principal"].id,
-                mensajes["panel_progreso_secundaria"].id,
-            ],
-        )
-        print("✅ Paneles de progreso (Principal + Secundaria) actualizados")
+        msg = await obtener_mensaje_fijo(channel, "panel_islas")
+        await msg.edit(content=None, embeds=[construir_embed_isla("principal"), construir_embed_isla("secundaria")])
+        for viejo in ("panel_progreso", "panel_progreso_principal", "panel_progreso_secundaria"):
+            await eliminar_mensaje_fijo_si_existe(channel, viejo)
+        print("✅ Panel de niveles de las islas actualizado")
     except Exception as e:
         print(f"❌ Error en actualizar_panel_progreso: {e}")
 

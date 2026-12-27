@@ -4,6 +4,7 @@ Ejecutar (necesita discord.py instalado): python -m unittest test_canales
 """
 import asyncio
 import unittest
+from datetime import date
 from unittest import mock
 from unittest.mock import AsyncMock, MagicMock
 
@@ -110,6 +111,82 @@ class Stock(Canales):
         c.history = historial
         await b.quitar_paneles_stock_viejos()
         self.assertEqual([x.delete.await_count for x in viejos + quedan], [1, 1, 1, 0, 0, 0, 0])
+
+
+class NivelesDeIslas(Canales):
+    """Con los números de la captura del panel del 27/12/2026."""
+
+    def setUp(self):
+        super().setUp()
+        self.parche(mock.patch.object(b, "today_local", return_value=date(2026, 12, 27)))
+        self.parche(mock.patch.object(b, "local_date_str", return_value="2026-12-27"))
+        self.registrar("shulker", "2026-12-27", 47)
+        self.calibrar("", 178543849, 47)
+        self.calibrar("_secundaria", 0, 0)
+
+    def registrar(self, tabla, fecha, total):
+        b.cursor.execute(f"INSERT INTO {tabla} VALUES (1, 'P1', ?, ?)", (fecha, total))
+
+    def calibrar(self, sufijo, nivel, shulkers):
+        for clave, valor in (("level", nivel), ("shulkers", shulkers), ("date", "2026-12-27")):
+            b.set_progress_value(f"base_{clave}{sufijo}", str(valor))
+
+    def texto(self, destino):
+        e = b.construir_embed_isla(destino)
+        return "\n".join([e.title, e.description, *(f"{f.name}\n{f.value}" for f in e.fields)])
+
+    def test_mismos_numeros_que_el_panel_anterior(self):
+        t = self.texto("principal")
+        for esperado in ("178,543,849", "**47** de 120", "39%", "71.4%", "**170** PVs + **5**"):
+            self.assertIn(esperado, t)
+
+    def test_lo_ganado_hoy_y_el_proximo_hito(self):
+        t = self.texto("principal")
+        self.assertIn("+730,944", t)  # 47 × 15 552
+        self.assertIn("180M", t)
+        self.assertIn("**94** shulkers", t)
+
+    def test_calcula_cuando_llegan_al_ritmo_de_los_ultimos_siete_dias(self):
+        self.assertNotIn("ritmo", self.texto("principal"))  # sin días anteriores no se inventa una fecha
+        self.registrar("shulker", "2026-12-26", 300)
+        self.registrar("shulker", "2026-12-20", 120)
+        self.registrar("shulker", "2026-12-19", 5000)  # hace 8 días: no cuenta
+        self.calibrar("", 178543849, 5467)
+        t = self.texto("principal")
+        self.assertIn("**60** al día", t)
+        self.assertIn("**77** días", t)  # 4595 ÷ 60
+
+    def test_sin_calibrar_lo_dice_en_vez_de_mostrar_un_cero_por_ciento(self):
+        t = self.texto("secundaria")
+        self.assertIn("calibrar", t)
+        self.assertNotIn("250M", t)
+        self.assertIn("**0** de 120", t)
+
+    def test_metas_cumplidas(self):
+        self.registrar("shulker", "2026-12-26", 100)
+        self.calibrar("", 250000001, 147)
+        b.cursor.execute("UPDATE shulker SET total = 130 WHERE fecha = '2026-12-27'")
+        t = self.texto("principal")
+        self.assertIn("✅", t)
+        self.assertIn("alcanzada", t)
+        self.assertNotIn("ritmo", t)
+
+    def test_sin_fecha_de_calibracion_no_falla(self):
+        b.set_progress_value("base_date", "")
+        self.assertIn("ENDCORE TEAM", b.construir_embed_isla("principal").footer.text)
+
+    async def test_un_solo_mensaje_y_quita_los_dos_viejos(self):
+        c = self.canales[b.PROGRESS_CHANNEL_ID] = canal_falso(b.PROGRESS_CHANNEL_ID)
+        viejos = {}
+        for tipo in ("panel_progreso_principal", "panel_progreso_secundaria"):
+            viejos[tipo] = await b.obtener_mensaje_fijo(c, tipo)
+            viejos[tipo].delete = AsyncMock()
+        await b.actualizar_panel_progreso()
+        await b.actualizar_panel_progreso()
+        self.assertEqual(len(c.enviados), 3)
+        self.assertEqual([e.title for e in c.enviados[2].edit.await_args.kwargs["embeds"]], ["🏝️ Isla Principal", "🌿 Isla Secundaria"])
+        for m in viejos.values():
+            m.delete.assert_awaited_once()
 
 
 class Antecedentes(Canales):

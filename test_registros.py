@@ -271,7 +271,7 @@ class Correcciones(Base):
 
     def nuevas(self, sufijo="", total=b.total_shulkers_all_time):
         base = int(b.get_progress_value(f"base_shulkers{sufijo}"))
-        return b._calcular_progreso_isla(1000, base, total(), 0)["nuevos_sh"]
+        return b._calcular_progreso_isla(1000, base, total())["nuevos_sh"]
 
     async def test_quitar_algo_anterior_a_la_calibracion_no_baja_el_nivel(self):
         for destino, tabla, sufijo, total in (("principal", "shulker", "", b.total_shulkers_all_time),
