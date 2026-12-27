@@ -5,6 +5,7 @@ import json
 import sqlite3
 import discord
 import shutil
+import unicodedata
 import aiohttp
 import sanciones
 import tag_nick
@@ -3248,8 +3249,6 @@ def is_staff_member(member: discord.Member) -> bool:
     return (
         any(r.id == ROLE_STAFF_ID for r in member.roles)
         or member.guild_permissions.administrator
-        or member.guild_permissions.manage_guild
-        or member.guild_permissions.manage_messages
     )
 
 def get_staff_action_info(action: str) -> tuple[str, str]:
@@ -5203,6 +5202,274 @@ async def canalanuncios(ctx):
         f"✅ Listo. **Cada mensaje** que el staff escriba aquí se publica al momento en {importante.mention} con @everyone "
         "y el nombre de quien lo escribió. Usen este canal solo para anunciar.",
         mention_author=False, allowed_mentions=discord.AllowedMentions.none(),
+    )
+
+
+# ===============================
+# ORDEN DE LOS ROLES DEL SERVIDOR
+# ===============================
+ROLES_CHANNEL_ID = 1468990253292327085  # canal 🎭・roles (explica cada rol)
+
+_PERMISOS_MODERADOR = dict(
+    manage_messages=True, manage_threads=True, pin_messages=True, moderate_members=True,
+    mute_members=True, deafen_members=True, move_members=True, change_nickname=True,
+)
+_PERMISOS_COADMIN = dict(
+    _PERMISOS_MODERADOR, kick_members=True, manage_nicknames=True, view_audit_log=True, create_events=True, manage_events=True,
+)
+_PERMISOS_ADMIN = dict(
+    _PERMISOS_COADMIN, ban_members=True, manage_channels=True, manage_roles=True, create_instant_invite=True,
+)
+# De mayor a menor. clave -> (nombre, etiqueta en el apodo, permisos además de los de @everyone, qué hace)
+CARGOS = {
+    "founder": ("👑 Founder", "CEO", None, "Máxima autoridad: define las normas y toma las decisiones finales."),
+    "admin": ("🛡️ Admin", "ADM", _PERMISOS_ADMIN, "Apoya al Founder, aplica las reglas y resuelve los conflictos importantes."),
+    "coadmin": ("🔱 Co-Admin", "MNG", _PERMISOS_COADMIN, "Organiza el team y sigue la actividad."),
+    "moderador": ("⚔️ Moderador", "MOD", _PERMISOS_MODERADOR, "Mantiene el orden en los chats y en la voz."),
+}
+ROLES_SOBRANTES = {
+    "isla primaria", "isla secundaria", "isla neutral", "primer teniente", "teniente", "capitan", "élite", "old", "kid", "restringido",
+}
+PERMISOS_ES = {
+    "manage_messages": "borrar mensajes", "manage_threads": "gestionar hilos", "pin_messages": "fijar mensajes",
+    "moderate_members": "aislar", "mute_members": "silenciar", "deafen_members": "ensordecer", "move_members": "mover",
+    "change_nickname": "cambiar su apodo", "kick_members": "expulsar", "manage_nicknames": "cambiar apodos",
+    "view_audit_log": "ver el registro", "create_events": "crear eventos", "manage_events": "gestionar eventos",
+    "ban_members": "banear", "manage_channels": "gestionar canales", "manage_roles": "gestionar roles",
+    "create_instant_invite": "invitar", "manage_guild": "gestionar servidor", "mention_everyone": "mencionar a @everyone",
+}
+
+
+def clave_rol(nombre: str) -> str:
+    """Solo las letras, sin adornos ni tipografías raras: '🎖️【𝑻𝒆𝒏𝒊𝒆𝒏𝒕𝒆】✮' → 'teniente'."""
+    texto = unicodedata.normalize("NFKC", nombre).lower()
+    return " ".join("".join(c for c in texto if c.isalpha() or c == " ").split())
+
+
+def planear_roles(guild: discord.Guild) -> dict:
+    """Qué hay que cambiar para dejar los roles en orden. No toca nada. ValueError si algo no se reconoce."""
+    ids_bot = {ROLE_STAFF_ID, ROLE_ECR_ID, ROLE_INVITADO_ID, *map(rol_labor_id, LABORES), *(rol_rango_id(r[0]) for r in RANGOS)}
+    if not all(guild.get_role(i) for i in ids_bot):
+        raise ValueError("Falta algún rol de los que usa el bot. Ejecuta antes `!crearroles`.")
+    libres = [r for r in guild.roles if not (r.is_default() or r.managed or r.id in ids_bot)]
+    cargos = {}
+    for clave, (nombre, *_) in CARGOS.items():
+        iguales = [r for r in libres if clave_rol(r.name) == clave]
+        if len(iguales) != 1:
+            raise ValueError(f"Esperaba un solo rol {nombre} y encontré {len(iguales)}.")
+        cargos[clave] = iguales[0]
+    borrar = [r for r in libres if clave_rol(r.name) in ROLES_SOBRANTES]
+    staff, ecr, invitado = (guild.get_role(i) for i in (ROLE_STAFF_ID, ROLE_ECR_ID, ROLE_INVITADO_ID))
+
+    quitar = []
+    for m in guild.members:
+        suyos = [c for c in CARGOS if cargos[c] in m.roles]
+        if m.bot or (invitado in m.roles and ecr not in m.roles):
+            sobran = [cargos[c] for c in suyos] + ([staff] if staff in m.roles else [])
+        else:
+            queda = "founder" if "founder" in suyos else next((c for c in suyos if f"【{CARGOS[c][1]}】" in m.display_name), suyos[0] if suyos else None)
+            sobran = [cargos[c] for c in suyos if c != queda]
+        if sobran:
+            quitar.append((m, sobran))
+
+    deseado = {cargos[c]: (nombre, extra) for c, (nombre, _, extra, _) in CARGOS.items()}
+    deseado[staff] = ("🧰 STAFF", {})  # identifica al equipo ante el bot; los permisos los da el cargo
+    deseado[ecr] = ("👾 ECR", None)
+    if guild.premium_subscriber_role:
+        deseado[guild.premium_subscriber_role] = ("☄️ Booster", None)
+    comunes, editar = guild.default_role.permissions.value, []
+    for rol, (nombre, extra) in deseado.items():
+        permisos = rol.permissions if extra is None else discord.Permissions((rol.permissions.value & comunes) | discord.Permissions(**extra).value)
+        if (rol.name, rol.permissions) != (nombre, permisos):
+            editar.append((rol, nombre, permisos))
+
+    actuales = sorted((r for r in guild.roles if not r.is_default() and r not in borrar), key=lambda r: r.position, reverse=True)
+    arriba = [r for r in actuales if r.position > cargos["founder"].position]
+    fijos = [*cargos.values(), staff, *([guild.premium_subscriber_role] if guild.premium_subscriber_role else [])]
+    propios = [*(guild.get_role(rol_rango_id(r[0])) for r in reversed(RANGOS)), ecr, *(guild.get_role(rol_labor_id(k)) for k in LABORES), invitado]
+    otros = [r for r in actuales if r not in arriba and r not in fijos and r not in propios]
+    orden = [
+        *(r for r in arriba if r not in fijos and r not in propios), *fijos,
+        *(r for r in otros if not r.managed),  # los de !mirol van sobre Leyenda para que se vea su color
+        *propios, *(r for r in otros if r.managed),
+    ]
+    return {"borrar": borrar, "cargos": quitar, "editar": editar, "orden": orden, "mover": orden != actuales}
+
+
+def canales_que_pierde(member: discord.Member, sobran: list[discord.Role]) -> list:
+    """Canales que el miembro ve hoy y dejaría de ver sin esos roles."""
+    def ve(canal, roles) -> bool:
+        if any(r.permissions.administrator for r in roles):
+            return True
+        base = canal.overwrites_for(member.guild.default_role).view_channel
+        visible = any(r.permissions.view_channel for r in roles) if base is None else base
+        por_rol = [canal.overwrites_for(r).view_channel for r in roles if not r.is_default()]
+        visible = True if True in por_rol else False if False in por_rol else visible
+        propio = canal.overwrites_for(member).view_channel
+        return visible if propio is None else propio
+
+    quedan = [r for r in member.roles if r not in sobran]
+    return [c for c in member.guild.channels if ve(c, member.roles) and not ve(c, quedan)]
+
+
+def construir_embed_plan_roles(guild: discord.Guild, plan: dict) -> discord.Embed:
+    def recortar(lineas: list[str]) -> str:
+        texto = "\n".join(lineas)
+        return texto if len(texto) <= 1000 else texto[:1000] + "…"
+
+    def cambios(rol, nuevos) -> str:
+        antes, despues = dict(rol.permissions), dict(nuevos)
+        lista = [(signo, PERMISOS_ES.get(n, n)) for signo, gana in (("+", True), ("−", False)) for n in despues if antes[n] != despues[n] and despues[n] == gana]
+        return " · ".join(f"{signo}{n}" for signo, n in lista)
+
+    e = discord.Embed(title="🎭 Orden de roles · vista previa", description="Todavía no se ha cambiado nada.", color=0x9B59B6)
+    if plan["borrar"]:
+        e.add_field(name=f"🗑️ Se borran {len(plan['borrar'])}", value=recortar([
+            f"{r.name} · {len(r.members)}" + (f" · se usa en {', '.join(usan[:3])}" if (usan := [c.mention for c in guild.channels if r in c.overwrites]) else "")
+            for r in plan["borrar"]
+        ]), inline=False)
+    if plan["cargos"]:
+        e.add_field(name="👮 Un solo cargo por persona", value=recortar([
+            f"**{m.display_name}** pierde {', '.join(r.name for r in sobran)}"
+            + (f" · dejará de ver {', '.join(c.mention for c in ocultos[:4])}{f' y {len(ocultos) - 4} más' if len(ocultos) > 4 else ''}"
+               if (ocultos := [] if m == guild.owner else canales_que_pierde(m, sobran)) else "")
+            for m, sobran in plan["cargos"]
+        ]), inline=False)
+    if permisos := [f"**{nombre}**: {texto}" for r, nombre, p in plan["editar"] if (texto := cambios(r, p))]:
+        e.add_field(name="🔑 Permisos", value=recortar(permisos), inline=False)
+    if nombres := [f"{r.name} → {nombre}" for r, nombre, _ in plan["editar"] if r.name != nombre]:
+        e.add_field(name="✏️ Nombres", value=recortar(nombres), inline=False)
+    if plan["mover"]:
+        e.add_field(name="↕️ Orden, de arriba abajo", value=recortar([" › ".join(r.name for r in plan["orden"])]), inline=False)
+    e.add_field(
+        name="⚠️ Antes de aplicar",
+        value="Borrar un rol **no se puede deshacer**. Si quieres salvar alguno, cancela, cámbiale el nombre y repite el comando.\n"
+              "Al aplicar, primero te llega por privado una copia de todos los roles, sus permisos y quién los tiene.",
+        inline=False,
+    )
+    return e
+
+
+def copia_de_roles(guild: discord.Guild) -> discord.File:
+    datos = [{
+        "id": r.id, "nombre": r.name, "color": str(r.color), "permisos": r.permissions.value, "posicion": r.position,
+        "separado": r.hoist, "mencionable": r.mentionable,
+        "miembros": [] if r.is_default() else [{"id": m.id, "nombre": m.display_name} for m in r.members],
+        "canales": [{"canal": c.name, "permite": par[0].value, "niega": par[1].value}
+                    for c in guild.channels if r in c.overwrites and (par := c.overwrites_for(r).pair())],
+    } for r in guild.roles]
+    contenido = json.dumps(datos, ensure_ascii=False, indent=1).encode()
+    return discord.File(io.BytesIO(contenido), f"roles_{local_now().strftime('%Y%m%d_%H%M')}.json")
+
+
+async def aplicar_plan_roles(guild: discord.Guild, plan: dict) -> list[str]:
+    """Aplica el plan y devuelve lo que no se pudo hacer. Un fallo no frena el resto."""
+    fallos, motivo = [], "Orden de roles (!ordenarroles)"
+
+    async def intentar(que: str, tarea):
+        try:
+            await tarea
+        except discord.HTTPException as e:
+            print(f"❌ Orden de roles · {que}: {e}")
+            fallos.append(que)
+
+    for m, sobran in plan["cargos"]:
+        await intentar(f"cargos de {m.display_name}", m.remove_roles(*sobran, reason=motivo))
+    for rol, nombre, permisos in plan["editar"]:
+        await intentar(f"editar {rol.name}", rol.edit(name=nombre, permissions=permisos, reason=motivo))
+    for rol in plan["borrar"]:
+        await intentar(f"borrar {rol.name}", rol.delete(reason=motivo))
+    if plan["mover"]:
+        movibles = [r for r in reversed(plan["orden"]) if r.position < guild.me.top_role.position]
+        await intentar("ordenar la lista", guild.edit_role_positions({r: i for i, r in enumerate(movibles, 1)}, reason=motivo))
+    await intentar("actualizar #roles", publicar_explicacion_roles(guild))
+    return fallos
+
+
+async def publicar_explicacion_roles(guild: discord.Guild):
+    """Reescribe el mensaje de #roles que explica para qué sirve cada rol."""
+    canal = bot.get_channel(ROLES_CHANNEL_ID)
+    if not canal:
+        return
+    cursor.execute("SELECT 1 FROM mensajes_fijos WHERE tipo = 'explicacion_roles'")
+    if not cursor.fetchone():  # la primera vez aprovecha el mensaje que ya estaba publicado
+        async for m in canal.history(limit=50):
+            if m.author == bot.user and any("ROLES DE ENDCORE" in str(e.to_dict()).upper() for e in m.embeds):
+                cursor.execute("INSERT INTO mensajes_fijos (tipo, message_id) VALUES ('explicacion_roles', ?)", (m.id,))
+                db.commit()
+                break
+    por_clave = {clave_rol(r.name): r.mention for r in guild.roles if not r.managed}
+    menciones = {r.id: r.mention for r in guild.roles}
+    e = discord.Embed(title="🎭 Roles de ENDCORE TEAM", color=0x9B59B6)
+    e.add_field(name="👮 Staff", value="\n".join(
+        [f"{por_clave.get(clave, nombre)} — {que}" for clave, (nombre, _, _, que) in CARGOS.items()]
+        + [f"{menciones.get(ROLE_STAFF_ID, 'STAFF')} — Todo el equipo de staff."]
+    ), inline=False)
+    e.add_field(name="🏅 Rangos por PA", value="\n".join(
+        f"{menciones.get(rol_rango_id(key), nombre)} · `{pa:,}` PA" for key, _, nombre, pa, _ in reversed(RANGOS)
+    ), inline=False)
+    e.add_field(
+        name="🎯 Labores", value=f"Eliges hasta {MAX_LABORES} en <#{FUNCIONES_CHANNEL_ID}>\n"
+        + " ".join(menciones.get(rol_labor_id(k), v[1]) for k, v in LABORES.items()), inline=False,
+    )
+    e.add_field(name="💜 Team", value=(
+        f"{menciones.get(ROLE_ECR_ID, 'ECR')} — Miembro oficial del team.\n"
+        f"{menciones.get(ROLE_INVITADO_ID, 'Invitado')} — Solo ve la zona de invitados."
+        + (f"\n{guild.premium_subscriber_role.mention} — Mejora el servidor con Nitro. ¡Gracias!" if guild.premium_subscriber_role else "")
+    ), inline=False)
+    e.set_footer(text="ENDCORE TEAM · ¿dudas sobre tu rol? Pregunta al staff")
+    msg = await obtener_mensaje_fijo(canal, "explicacion_roles")
+    await msg.edit(content=None, embed=e)
+
+
+class OrdenarRolesView(discord.ui.View):
+    def __init__(self, autor_id: int, plan: dict):
+        super().__init__(timeout=600)
+        self.autor_id, self.plan = autor_id, plan
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        return interaction.user.id == self.autor_id
+
+    @discord.ui.button(label="Guardar copia y aplicar", style=discord.ButtonStyle.danger, emoji="🎭")
+    async def aplicar(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.stop()
+        await interaction.response.edit_message(content="💾 Guardando la copia…", view=None)
+        try:
+            await interaction.user.send("💾 Copia de los roles **antes** de ordenarlos. Guárdala.", file=copia_de_roles(interaction.guild))
+        except discord.HTTPException:
+            await interaction.edit_original_response(
+                content="❌ No pude enviarte la copia por privado, así que **no cambié nada**. Abre tus mensajes privados y repite el comando."
+            )
+            return
+        await interaction.edit_original_response(content="🎭 Ordenando los roles… tarda alrededor de un minuto.")
+        fallos = await aplicar_plan_roles(interaction.guild, self.plan)
+        texto = "✅ **Roles ordenados.** Tienes la copia anterior en tus mensajes privados."
+        if fallos:
+            texto = "⚠️ Terminé, pero esto no se pudo hacer (puedes repetir el comando):\n• " + "\n• ".join(fallos)
+        await interaction.edit_original_response(content=texto[:1990])
+
+    @discord.ui.button(label="Cancelar", style=discord.ButtonStyle.secondary)
+    async def cancelar(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.stop()
+        await interaction.response.edit_message(content="Cancelado. No se cambió nada.", embed=None, view=None)
+
+
+@bot.command(name="ordenarroles")
+@commands.has_permissions(administrator=True)
+async def ordenarroles(ctx):
+    """Muestra cómo quedarían los roles del servidor y los ordena si lo confirmas (antes te envía una copia)."""
+    if not ctx.guild.chunked:
+        await ctx.guild.chunk()
+    try:
+        plan = planear_roles(ctx.guild)
+    except ValueError as e:
+        await ctx.reply(f"❌ No sigo, para no equivocarme: {e}", mention_author=False)
+        return
+    if not (plan["borrar"] or plan["cargos"] or plan["editar"] or plan["mover"]):
+        await ctx.reply("✨ Los roles ya están en orden.", mention_author=False)
+        return
+    await ctx.reply(
+        embed=construir_embed_plan_roles(ctx.guild, plan), view=OrdenarRolesView(ctx.author.id, plan), mention_author=False
     )
 
 
